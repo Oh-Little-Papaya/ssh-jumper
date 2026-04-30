@@ -1,0 +1,20 @@
+build/
+build-*/
+build_nosys/
+build_verify/
+cmake-build-*/
+CMakeCache.txt
+CMakeFiles/
+.git/
+*.o
+*.a
+*.so
+*.log
+
+# Do not send generated binaries or runtime secrets to Docker builds.
+docker/ssh_jump_*
+docker/server-config/ssh_jump_*
+docker/server-config/host_key*
+docker/server-config/users.conf
+docker/server-config/agent_tokens.conf
+test_env/
