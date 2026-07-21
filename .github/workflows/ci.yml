@@ -15,12 +15,19 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: ${{ github.job }}-${{ runner.os }}
+          max-size: 500M
+
       - name: Install dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential \
             ca-certificates \
+            ccache \
             cmake \
             libssh-dev \
             libssl-dev \
@@ -33,10 +40,130 @@ jobs:
             -DCMAKE_BUILD_TYPE=Debug \
             -DENABLE_FOLLY=OFF \
             -DUSE_SYSTEM_LIBSSH=ON \
-            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 
       - name: Build
         run: cmake --build build-ci
 
       - name: Test
         run: ctest --test-dir build-ci --output-on-failure
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-and-test-logs
+          path: |
+            build-ci/CMakeFiles/*.log
+            build-ci/**/*.log
+            build-ci/Testing/Temporary/LastTest.log
+          if-no-files-found: ignore
+
+  build-folly:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: ${{ github.job }}-${{ runner.os }}
+          max-size: 1G
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            ccache \
+            cmake \
+            libssh-dev \
+            libssl-dev \
+            ninja-build \
+            pkg-config
+
+      - name: Install Folly
+        run: sudo ./scripts/install_folly.sh
+
+      - name: Configure with Folly
+        run: |
+          cmake -S . -B build-folly -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DENABLE_FOLLY=ON \
+            -DUSE_SYSTEM_LIBSSH=ON \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+
+      - name: Build with Folly
+        run: cmake --build build-folly
+
+      - name: Test with Folly
+        run: ctest --test-dir build-folly --output-on-failure
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-folly-logs
+          path: |
+            build-folly/CMakeFiles/*.log
+            build-folly/**/*.log
+            build-folly/Testing/Temporary/LastTest.log
+          if-no-files-found: ignore
+
+  build-asan:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: ${{ github.job }}-${{ runner.os }}
+          max-size: 500M
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            ccache \
+            cmake \
+            libssh-dev \
+            libssl-dev \
+            ninja-build \
+            pkg-config
+
+      - name: Configure with ASan
+        run: |
+          cmake -S . -B build-asan -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DENABLE_ASAN=ON \
+            -DENABLE_FOLLY=OFF \
+            -DUSE_SYSTEM_LIBSSH=ON \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+
+      - name: Build with ASan
+        run: cmake --build build-asan
+
+      - name: Test with ASan
+        run: ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 ctest --test-dir build-asan --output-on-failure
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-asan-logs
+          path: |
+            build-asan/CMakeFiles/*.log
+            build-asan/**/*.log
+            build-asan/Testing/Temporary/LastTest.log
+          if-no-files-found: ignore

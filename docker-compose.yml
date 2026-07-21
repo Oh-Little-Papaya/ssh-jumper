@@ -1,5 +1,10 @@
 name: ssh-jump
 
+# NOTE: This compose file uses plain environment variables for secrets so that
+# local testing works out of the box. For production deployments, use Docker
+# secrets or mounted files for CLUSTER_SHARED_TOKEN, ADMIN_TOKEN, and
+# AGENT_ROOT_PASSWORD instead of passing them through the environment.
+
 services:
   # ============================================
   # SSH Jump Server (跳板机服务器)
@@ -15,14 +20,14 @@ services:
     networks:
       - jump-network
     ports:
-      - "${DOCKER_JUMP_SSH_BIND:-2222}:2222"  # SSH 用户连接端口
-      - "${DOCKER_JUMP_CLUSTER_BIND:-8888}:8888"  # Agent 注册端口
+      - "127.0.0.1:${DOCKER_JUMP_SSH_BIND:-2222}:2222"  # SSH 用户连接端口
+      - "127.0.0.1:${DOCKER_JUMP_CLUSTER_BIND:-8888}:8888"  # Agent 注册端口
     volumes:
       - ./docker/server-config:/etc/ssh_jump
       - server-logs:/var/log/ssh_jump
     environment:
       - LOG_LEVEL=debug
-      - SERVER_USERS=${SERVER_USERS:?Set SERVER_USERS, for example admin:StrongPass123}
+      - SERVER_USERS=${SERVER_USERS:?Set SERVER_USERS, for example admin:<GENERATE_STRONG_PASSWORD>}
       - CLUSTER_SHARED_TOKEN=${CLUSTER_SHARED_TOKEN:?Set CLUSTER_SHARED_TOKEN}
       - ADMIN_TOKEN=${ADMIN_TOKEN:?Set ADMIN_TOKEN}
       - DEFAULT_TARGET_PASSWORD=${AGENT_ROOT_PASSWORD:?Set AGENT_ROOT_PASSWORD}
@@ -35,11 +40,16 @@ services:
       retries: 5
       start_period: 10s
     restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 512M
 
   # ============================================
   # SSH Jump Agent (被管理的资产)
   # ============================================
-  
+
   # Web 服务器 - 可被所有用户访问
   web-server-01:
     build:
@@ -63,6 +73,11 @@ services:
       jump-server:
         condition: service_healthy
     restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 256M
 
   # API 服务器 - 可被所有用户访问
   api-server-01:
@@ -87,6 +102,11 @@ services:
       jump-server:
         condition: service_healthy
     restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 256M
 
   # 数据库服务器 - developer 不可访问
   db-server-01:
@@ -111,6 +131,11 @@ services:
       jump-server:
         condition: service_healthy
     restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 256M
 
   # 缓存服务器 - developer 不可访问
   cache-server-01:
@@ -135,6 +160,11 @@ services:
       jump-server:
         condition: service_healthy
     restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 256M
 
   # ============================================
   # SSH Jump Client (用户客户端)
@@ -167,6 +197,11 @@ services:
     stdin_open: true
     tty: true
     command: ["/bin/bash", "-c", "echo 'Client ready. Run: client-test.sh'; sleep infinity"]
+    deploy:
+      resources:
+        limits:
+          cpus: '0.25'
+          memory: 128M
 
 networks:
   jump-network:

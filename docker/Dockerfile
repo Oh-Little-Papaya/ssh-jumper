@@ -147,9 +147,6 @@ RUN chmod +x /opt/ssh_jump/ssh_jump_server && \
     ln -sf /opt/ssh_jump/ssh_jump_node_tool /usr/local/bin/ && \
     ln -sf /opt/ssh_jump/ssh_jump_cluster_admin_tool /usr/local/bin/
 
-# 复制默认配置
-COPY docker/server-config/ /etc/ssh_jump/
-
 # 启动脚本
 COPY docker/scripts/start-server.sh /usr/local/bin/
 RUN chmod +x /usr/local/bin/start-server.sh

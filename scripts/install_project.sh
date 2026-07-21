@@ -8,6 +8,55 @@ BUILD_TYPE="${BUILD_TYPE:-Release}"
 INSTALL_PREFIX="${INSTALL_PREFIX:-/usr/local}"
 BUILD_DIR="${BUILD_DIR:-${PROJECT_ROOT}/build}"
 PARALLEL_JOBS="${PARALLEL_JOBS:-$(nproc)}"
+ENABLE_FOLLY="${ENABLE_FOLLY:-OFF}"
+
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") [OPTIONS]
+
+Options:
+  --prefix PATH          Install prefix (default: /usr/local)
+  --build-type TYPE      CMake build type (default: Release)
+  --build-dir PATH       CMake build directory (default: ${PROJECT_ROOT}/build)
+  --enable-folly         Enable Folly support (default: OFF)
+  -j, --parallel N       Number of parallel build jobs (default: "$(nproc)")
+  -h, --help             Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --prefix)
+            INSTALL_PREFIX="$2"
+            shift 2
+            ;;
+        --build-type)
+            BUILD_TYPE="$2"
+            shift 2
+            ;;
+        --build-dir)
+            BUILD_DIR="$2"
+            shift 2
+            ;;
+        --enable-folly)
+            ENABLE_FOLLY=ON
+            shift
+            ;;
+        -j|--parallel)
+            PARALLEL_JOBS="$2"
+            shift 2
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "[ERROR] Unknown option: $1" >&2
+            usage
+            exit 1
+            ;;
+    esac
+done
 
 if [[ "${EUID}" -eq 0 ]]; then
     SUDO=""
@@ -62,9 +111,14 @@ echo "[INFO] PROJECT_ROOT=${PROJECT_ROOT}"
 echo "[INFO] BUILD_TYPE=${BUILD_TYPE}"
 echo "[INFO] INSTALL_PREFIX=${INSTALL_PREFIX}"
 echo "[INFO] BUILD_DIR=${BUILD_DIR}"
+echo "[INFO] ENABLE_FOLLY=${ENABLE_FOLLY}"
 
-echo "[INFO] Installing Folly and its dependencies..."
-FOLLY_PREFIX="${INSTALL_PREFIX}" "${SCRIPT_DIR}/install_folly.sh"
+if [[ "${ENABLE_FOLLY}" == "ON" || "${ENABLE_FOLLY}" == "AUTO" ]]; then
+    echo "[INFO] Installing Folly and its dependencies..."
+    FOLLY_PREFIX="${INSTALL_PREFIX}" ENABLE_FOLLY="${ENABLE_FOLLY}" "${SCRIPT_DIR}/install_folly.sh"
+else
+    echo "[INFO] Folly disabled; skipping Folly installation"
+fi
 
 echo "[INFO] Installing project dependencies..."
 install_project_dependencies "${PKG_MANAGER}"
@@ -74,19 +128,34 @@ if [[ -f /usr/lib/x86_64-linux-gnu/libgflags.so ]] && [[ ! -e /usr/lib/x86_64-li
     $SUDO ln -sf /usr/lib/x86_64-linux-gnu/libgflags.so /usr/lib/x86_64-linux-gnu/libgflags_shared.so
 fi
 
+CMAKE_GENERATOR_FLAGS=()
+if command -v ninja >/dev/null 2>&1; then
+    CMAKE_GENERATOR_FLAGS=(-G Ninja)
+fi
+
 echo "[INFO] Configuring project..."
 cmake -S "${PROJECT_ROOT}" -B "${BUILD_DIR}" \
-  -G Ninja \
+  "${CMAKE_GENERATOR_FLAGS[@]}" \
   -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
   -DCMAKE_INSTALL_PREFIX="${INSTALL_PREFIX}" \
-  -DCMAKE_PREFIX_PATH="${INSTALL_PREFIX}"
+  -DCMAKE_PREFIX_PATH="${INSTALL_PREFIX}" \
+  -DENABLE_FOLLY="${ENABLE_FOLLY}"
 
 echo "[INFO] Building project..."
 cmake --build "${BUILD_DIR}" -j"${PARALLEL_JOBS}"
 
 echo "[INFO] Installing binaries..."
-$SUDO cmake --install "${BUILD_DIR}"
-$SUDO ldconfig
+if [[ "${INSTALL_PREFIX}" == "/usr" || "${INSTALL_PREFIX}" == "/usr/local" ]]; then
+    $SUDO cmake --install "${BUILD_DIR}"
+    $SUDO ldconfig
+else
+    cmake --install "${BUILD_DIR}"
+    echo "[INFO] Skipping ldconfig for non-system prefix ${INSTALL_PREFIX}"
+fi
+
+echo "[INFO] Running smoke test..."
+LD_LIBRARY_PATH="${INSTALL_PREFIX}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
+    "${INSTALL_PREFIX}/bin/ssh_jump_server" --version
 
 echo "[OK] Installation completed"
 echo "[OK] Binaries:"

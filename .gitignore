@@ -24,3 +24,4 @@ docker/server-config/host_key*
 docker/server-config/users.conf
 docker/server-config/agent_tokens.conf
 test_env/
+.venv/

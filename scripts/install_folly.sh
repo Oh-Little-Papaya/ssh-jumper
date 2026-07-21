@@ -10,10 +10,45 @@ cleanup() {
 }
 trap cleanup EXIT
 
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") [OPTIONS]
+
+Options:
+  --prefix PATH          Install prefix (default: /usr/local)
+  -h, --help             Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --prefix)
+            FOLLY_PREFIX="$2"
+            shift 2
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "[ERROR] Unknown option: $1" >&2
+            usage
+            exit 1
+            ;;
+    esac
+done
+
 if [[ "${EUID}" -eq 0 ]]; then
     SUDO=""
 else
     SUDO="sudo"
+fi
+
+# Skip the build if Folly is already installed at the requested prefix.
+if [[ -f "${FOLLY_PREFIX}/lib/cmake/folly/folly-config.cmake" ]] || \
+   [[ -f "${FOLLY_PREFIX}/lib64/cmake/folly/folly-config.cmake" ]]; then
+    echo "[INFO] Folly is already installed at ${FOLLY_PREFIX}; skipping build"
+    exit 0
 fi
 
 detect_pkg_manager() {
@@ -84,8 +119,13 @@ fi
 echo "[INFO] Building Folly ${FOLLY_TAG}..."
 git clone --depth 1 --branch "${FOLLY_TAG}" https://github.com/facebook/folly.git "${BUILD_ROOT}/folly"
 
+CMAKE_GENERATOR_FLAGS=()
+if command -v ninja >/dev/null 2>&1; then
+    CMAKE_GENERATOR_FLAGS=(-G Ninja)
+fi
+
 cmake -S "${BUILD_ROOT}/folly" -B "${BUILD_ROOT}/folly/build" \
-  -G Ninja \
+  "${CMAKE_GENERATOR_FLAGS[@]}" \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_INSTALL_PREFIX="${FOLLY_PREFIX}" \
   -DBUILD_TESTS=OFF \

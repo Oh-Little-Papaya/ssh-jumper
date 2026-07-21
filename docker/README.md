@@ -324,7 +324,8 @@ docker exec jump-server ssh_jump_node_tool --delete-node edge-01
 ## 配置文件
 
 ### Server 配置
-- 配置目录: `docker/server-config/config.conf`
+- 服务端为纯 CLI 参数驱动，不读取 `config.conf`。启动参数由 `docker-compose.yml` 中的环境变量传入，详细可用选项见 `ssh_jump_server --help`。
+- 挂载目录 `docker/server-config/` 到容器的 `/etc/ssh_jump`，用于存放主机密钥、子节点和权限文件。
 - SSH 端口: 2222
 - Agent 端口: 8888
 - 日志级别: debug
@@ -342,8 +343,8 @@ docker exec jump-server ssh_jump_node_tool --delete-node edge-01
 
 | 服务 | 容器内端口 | 宿主机端口 | 说明 |
 |------|-----------|-----------|------|
-| SSH | 2222 | 2222 | 用户连接端口 |
-| Agent | 8888 | 8888 | Agent 注册端口 |
+| SSH | 2222 | 127.0.0.1:2222 | 用户连接端口 |
+| Agent | 8888 | 127.0.0.1:8888 | Agent 注册端口 |
 
 ## 故障排查
 
