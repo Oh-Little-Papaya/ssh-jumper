@@ -6,6 +6,7 @@
 #include "test_framework.h"
 #include "../include/asset_manager.h"
 #include "../include/cluster_manager.h"
+#include <fstream>
 
 using namespace sshjump;
 
@@ -202,7 +203,8 @@ TEST(asset_manager_user_permissions, "资产管理") {
     AssetManager manager;
     
     // 测试用户权限配置加载
-    const char* testFile = "/tmp/test_permissions.conf";
+    TempDirectory tempDir;
+    const std::string testFile = tempDir.filePath("test_permissions.conf");
     std::ofstream file(testFile);
     file << "[user:admin]\n";
     file << "allow_all = true\n";
@@ -217,7 +219,6 @@ TEST(asset_manager_user_permissions, "资产管理") {
     file.close();
     
     bool result = manager.loadUserPermissions(testFile);
-    std::remove(testFile);
     
     ASSERT_TRUE(result);
     
@@ -252,7 +253,8 @@ TEST(asset_manager_permission_validation, "资产管理") {
     AssetManager manager;
     
     // 先加载权限配置
-    const char* testFile = "/tmp/test_perm_check.conf";
+    TempDirectory tempDir;
+    const std::string testFile = tempDir.filePath("test_perm_check.conf");
     std::ofstream file(testFile);
     file << "[user:admin]\n";
     file << "allow_all = true\n";
@@ -262,7 +264,6 @@ TEST(asset_manager_permission_validation, "资产管理") {
     file.close();
     
     manager.loadUserPermissions(testFile);
-    std::remove(testFile);
     
     // 直接测试用户权限（不需要资产存在）
     auto adminPerm = manager.getUserPermission("admin");
@@ -350,18 +351,18 @@ TEST(asset_info_from_agent_info, "资产管理") {
     return true;
 }
 
-TEST(asset_manager_can_user_access, "资产管理") {
+TEST(asset_manager_can_user_access_not_existing, "资产管理") {
     AssetManager manager;
     
     // 加载权限配置
-    const char* testFile = "/tmp/test_can_access.conf";
+    TempDirectory tempDir;
+    const std::string testFile = tempDir.filePath("test_can_access.conf");
     std::ofstream file(testFile);
     file << "[user:testuser]\n";
     file << "allowed_assets = web-01\n";
     file.close();
     
     manager.loadUserPermissions(testFile);
-    std::remove(testFile);
     
     // 测试 canUserAccess（资产不存在，所以应该返回 false）
     ASSERT_FALSE(manager.canUserAccess("testuser", "web-01"));
@@ -371,10 +372,80 @@ TEST(asset_manager_can_user_access, "资产管理") {
     return true;
 }
 
+TEST(asset_manager_can_user_access_allowed_and_denied, "资产管理") {
+    AssetManager manager;
+    
+    // 创建一个 ClusterManager 并注册几个在线 Agent（资产）
+    auto clusterManager = std::make_shared<ClusterManager>();
+    clusterManager->setSharedToken("shared-test-token");
+    
+    auto registerAgent = [&](const std::string& id, const std::string& hostname,
+                              const std::string& ip) {
+        AgentInfo agent;
+        agent.agentId = id;
+        agent.hostname = hostname;
+        agent.ipAddress = ip;
+        agent.authToken = "shared-test-token";
+        agent.isOnline = true;
+        ServiceInfo svc;
+        svc.type = "ssh";
+        svc.port = 22;
+        agent.services.push_back(svc);
+        clusterManager->registerAgent(agent, -1);
+    };
+    
+    registerAgent("web-01", "web-server-01", "10.0.0.11");
+    registerAgent("web-02", "web-server-02", "10.0.0.12");
+    registerAgent("db-01", "db-server-01", "10.0.0.13");
+    
+    // 初始化 AssetManager，从 ClusterManager 同步资产
+    ASSERT_TRUE(manager.initialize(clusterManager));
+    manager.refreshAssets();
+    
+    // 配置用户权限
+    UserPermission adminPerm;
+    adminPerm.username = "admin";
+    adminPerm.allowAll = true;
+    manager.upsertUserPermission(adminPerm);
+    
+    UserPermission devPerm;
+    devPerm.username = "developer";
+    devPerm.allowedAssets = {"web-01", "web-02"};
+    manager.upsertUserPermission(devPerm);
+    
+    UserPermission dbaPerm;
+    dbaPerm.username = "dba";
+    dbaPerm.allowedPatterns = {"db-*"};
+    dbaPerm.deniedAssets = {"db-02"};
+    manager.upsertUserPermission(dbaPerm);
+    
+    // admin 可以访问所有资产
+    ASSERT_TRUE(manager.canUserAccess("admin", "web-01"));
+    ASSERT_TRUE(manager.canUserAccess("admin", "web-02"));
+    ASSERT_TRUE(manager.canUserAccess("admin", "db-01"));
+    
+    // developer 只能访问明确允许的资产
+    ASSERT_TRUE(manager.canUserAccess("developer", "web-01"));
+    ASSERT_TRUE(manager.canUserAccess("developer", "web-02"));
+    ASSERT_FALSE(manager.canUserAccess("developer", "db-01"));
+    
+    // dba 可以通过模式访问 db-*，但被拒绝的除外
+    ASSERT_TRUE(manager.canUserAccess("dba", "db-01"));
+    ASSERT_FALSE(manager.canUserAccess("dba", "db-02"));
+    ASSERT_FALSE(manager.canUserAccess("dba", "web-01"));
+    
+    // 不存在的用户和资产
+    ASSERT_FALSE(manager.canUserAccess("unknown-user", "web-01"));
+    ASSERT_FALSE(manager.canUserAccess("admin", "nonexistent-asset"));
+    
+    return true;
+}
+
 TEST(asset_manager_invalid_max_sessions_value, "资产管理") {
     AssetManager manager;
 
-    const char* testFile = "/tmp/test_invalid_max_sessions.conf";
+    TempDirectory tempDir;
+    const std::string testFile = tempDir.filePath("test_invalid_max_sessions.conf");
     std::ofstream file(testFile);
     file << "[user:developer]\n";
     file << "allowed_patterns = web-*\n";
@@ -382,7 +453,6 @@ TEST(asset_manager_invalid_max_sessions_value, "资产管理") {
     file.close();
 
     ASSERT_TRUE(manager.loadUserPermissions(testFile));
-    std::remove(testFile);
 
     auto perm = manager.getUserPermission("developer");
     ASSERT_TRUE(perm.has_value());
@@ -437,7 +507,8 @@ TEST(asset_permission_complex_scenario, "资产管理") {
     AssetManager manager;
     
     // 创建复杂的权限配置
-    const char* testFile = "/tmp/test_complex_perm.conf";
+    TempDirectory tempDir;
+    const std::string testFile = tempDir.filePath("test_complex_perm.conf");
     std::ofstream file(testFile);
     file << "[user:devops]\n";
     file << "allowed_patterns = *\n";
@@ -451,7 +522,6 @@ TEST(asset_permission_complex_scenario, "资产管理") {
     file.close();
     
     bool result = manager.loadUserPermissions(testFile);
-    std::remove(testFile);
     
     ASSERT_TRUE(result);
     
@@ -486,7 +556,8 @@ TEST(asset_permission_complex_scenario, "资产管理") {
 TEST(asset_permission_need_approval, "资产管理") {
     AssetManager manager;
     
-    const char* testFile = "/tmp/test_approval.conf";
+    TempDirectory tempDir;
+    const std::string testFile = tempDir.filePath("test_approval.conf");
     std::ofstream file(testFile);
     file << "[user:contractor]\n";
     file << "allowed_patterns = temp-*\n";
@@ -494,7 +565,6 @@ TEST(asset_permission_need_approval, "资产管理") {
     file.close();
     
     manager.loadUserPermissions(testFile);
-    std::remove(testFile);
     
     auto perm = manager.getUserPermission("contractor");
     ASSERT_TRUE(perm.has_value());

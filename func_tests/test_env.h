@@ -15,8 +15,42 @@
 #include <fcntl.h>
 #include <sys/types.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 
 namespace func_test {
+
+// 获取一个可用的本地回环端口（绑定到 0 后读取实际端口）
+inline int findAvailablePort() {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return -1;
+    }
+
+    int reuse = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+
+    if (bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+
+    socklen_t len = sizeof(addr);
+    if (getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+        close(fd);
+        return -1;
+    }
+
+    int port = ntohs(addr.sin_port);
+    close(fd);
+    return port;
+}
 
 // 测试配置
 struct TestConfig {
@@ -47,8 +81,14 @@ struct TestConfig {
         serverBinary = (fs::path(binDir) / "ssh_jump_server").string();
         agentBinary = (fs::path(binDir) / "ssh_jump_agent").string();
         adminBinary = (fs::path(binDir) / "ssh_jump_cluster_admin_tool").string();
-        sshPort = 15022;        // 使用高位端口避免冲突
-        clusterPort = 15088;
+        sshPort = findAvailablePort();      // 动态端口，避免固定端口冲突
+        clusterPort = findAvailablePort();
+        if (sshPort < 0) {
+            sshPort = 15022;
+        }
+        if (clusterPort < 0 || clusterPort == sshPort) {
+            clusterPort = 15088;
+        }
     }
 };
 
@@ -87,9 +127,14 @@ public:
             _exit(1);
         }
         
-        // 父进程：等待进程启动
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
-        return isRunning();
+        // 父进程：轮询确认进程没有立即退出（最多 1 秒）
+        for (int i = 0; i < 20; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            if (!isRunning()) {
+                return false;
+            }
+        }
+        return true;
     }
     
     bool isRunning() {
@@ -164,6 +209,9 @@ public:
         
         // 创建主机密钥
         generateHostKey();
+
+        // 创建集群控制通道 TLS 证书
+        generateClusterTlsCerts();
         
         // 创建配置文件
         createServerConfig();
@@ -175,9 +223,15 @@ public:
     }
     
     void cleanup() {
-        // 停止所有进程
+        // 停止所有进程（包括测试内额外注册的进程）
         stopServer();
         stopAgent();
+        for (auto* pm : extraProcesses_) {
+            if (pm) {
+                pm->stop();
+            }
+        }
+        extraProcesses_.clear();
         
         // 清理工作目录
         if (fs::exists(config_.workDir)) {
@@ -197,6 +251,9 @@ public:
             "--users-file", config_.workDir + "/etc/users.conf",
             "--agent-token-file", config_.workDir + "/etc/agent_tokens.conf",
             "--pid-file", config_.workDir + "/run/ssh_jump.pid",
+            "--default-target-user", "root",
+            "--cluster-tls-cert", clusterCertFile_,
+            "--cluster-tls-key", clusterKeyFile_,
             "--user", config_.adminUser + ":" + config_.adminPassword
         };
         return serverProcess_.start(config_.serverBinary, args);
@@ -227,7 +284,9 @@ public:
             "-i", agentId,
             "-t", token,
             "-n", hostname,
-            "-I", agentIp
+            "-I", agentIp,
+            "--cluster-tls",
+            "--cluster-tls-ca", clusterCaFile_
         };
         return agentProcess_.start(config_.agentBinary, args);
     }
@@ -260,12 +319,48 @@ public:
     const std::string& getAgentBinary() const { return config_.agentBinary; }
     const std::string& getAdminBinary() const { return config_.adminBinary; }
 
+    std::vector<std::string> getAgentArgs(const std::string& agentId,
+                                          const std::string& token,
+                                          const std::string& hostname,
+                                          const std::string& ip) const {
+        return {
+            "-s", "127.0.0.1",
+            "-p", std::to_string(config_.clusterPort),
+            "-i", agentId,
+            "-t", token,
+            "-n", hostname,
+            "-I", ip,
+            "--cluster-tls",
+            "--cluster-tls-ca", clusterCaFile_
+        };
+    }
+
+    // 注册额外的子进程，确保 cleanup 时一起停止
+    void registerProcess(ProcessManager* pm) {
+        if (pm) {
+            extraProcesses_.push_back(pm);
+        }
+    }
+
+    // 等待集群端口可连接（服务器 readiness probe）
+    bool waitForServerReady(std::chrono::seconds timeout = std::chrono::seconds(10)) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (canConnectToClusterPort()) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        return canConnectToClusterPort();
+    }
+
     bool isNodeOnline(const std::string& agentId) {
         std::string output;
         int exitCode = -1;
         if (!runAdminTool({"--server", "127.0.0.1",
                            "--port", std::to_string(config_.clusterPort),
                            "--admin-token", config_.adminToken,
+                           "--tls-ca", clusterCaFile_,
                            "--list-nodes"},
                           output, exitCode) || exitCode != 0) {
             return false;
@@ -341,6 +436,22 @@ public:
     }
     
 private:
+    bool canConnectToClusterPort() {
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) {
+            return false;
+        }
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(static_cast<uint16_t>(config_.clusterPort));
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+
+        const int ret = connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+        close(fd);
+        return ret == 0;
+    }
+
     void generateHostKey() {
         std::string keyPath = config_.workDir + "/etc/host_key";
         std::string cmd = "ssh-keygen -t rsa -b 2048 -f " + keyPath + " -N '' -q";
@@ -350,6 +461,21 @@ private:
         std::string ecdsaKeyPath = config_.workDir + "/etc/host_key_ecdsa";
         std::string ecdsaCmd = "ssh-keygen -t ecdsa -b 256 -f " + ecdsaKeyPath + " -N '' -q";
         system(ecdsaCmd.c_str());
+    }
+
+    void generateClusterTlsCerts() {
+        clusterCertFile_ = config_.workDir + "/etc/cluster_cert.pem";
+        clusterKeyFile_ = config_.workDir + "/etc/cluster_key.pem";
+        clusterCaFile_ = clusterCertFile_;  // 自签证书，CA 即证书本身
+
+        const std::string cmd =
+            "openssl req -x509 -newkey rsa:2048 -keyout " + clusterKeyFile_ +
+            " -out " + clusterCertFile_ +
+            " -days 1 -nodes -subj '/CN=localhost' -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' 2>/dev/null";
+        const int rc = system(cmd.c_str());
+        if (rc != 0) {
+            std::cerr << "[WARN] Failed to generate cluster TLS certs, rc=" << rc << "\n";
+        }
     }
     
     void createServerConfig() {
@@ -431,6 +557,12 @@ private:
     TestConfig config_;
     ProcessManager serverProcess_;
     ProcessManager agentProcess_;
+    std::vector<ProcessManager*> extraProcesses_;
+
+    // 集群控制通道 TLS 测试证书路径
+    std::string clusterCertFile_;
+    std::string clusterKeyFile_;
+    std::string clusterCaFile_;
 };
 
 // 全局测试环境

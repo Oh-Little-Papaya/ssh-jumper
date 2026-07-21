@@ -15,14 +15,16 @@ using namespace sshjump;
 // 配置加载测试
 // ============================================
 TEST(config_load_valid_file, "配置管理") {
+    TempDirectory tempDir;
+    const std::string userFile = tempDir.filePath("test_users.conf");
     // 创建测试配置文件
-    const char* testFile = "/tmp/test_config_valid.conf";
+    const std::string testFile = tempDir.filePath("test_config_valid.conf");
     std::ofstream file(testFile);
     file << "# Test configuration\n";
     file << "[ssh]\n";
     file << "listen_address = 127.0.0.1\n";
     file << "port = 3333\n";
-    file << "host_key_path = /tmp/host_key\n";
+    file << "host_key_path = " << tempDir.filePath("host_key") << "\n";
     file << "auth_methods = publickey,password\n";
     file << "permit_root_login = true\n";
     file << "max_auth_tries = 5\n";
@@ -39,26 +41,23 @@ TEST(config_load_valid_file, "配置管理") {
     file << "bridge_idle_timeout_seconds = 900\n";
     file << "\n";
     file << "[security]\n";
-    file << "users_file = /tmp/test_users.conf\n";
-    file << "target_known_hosts_file = /tmp/test_target_known_hosts\n";
+    file << "users_file = " << userFile << "\n";
+    file << "target_known_hosts_file = " << tempDir.filePath("target_known_hosts") << "\n";
     file << "target_host_key_trust_on_first_use = false\n";
     file.close();
     
     // 创建空的用户文件，避免创建默认用户
-    std::ofstream userFile("/tmp/test_users.conf");
-    userFile << "admin = 5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8\n"; // "password" 的 SHA256
-    userFile.close();
+    std::ofstream ufile(userFile);
+    ufile << "admin = 5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8\n"; // "password" 的 SHA256
+    ufile.close();
     
     ConfigManager config;
     bool result = config.loadFromFile(testFile);
     
-    std::remove(testFile);
-    std::remove("/tmp/test_users.conf");
-    
     ASSERT_TRUE(result);
     ASSERT_EQ("127.0.0.1", config.getServerConfig().ssh.listenAddress);
     ASSERT_EQ(3333, config.getServerConfig().ssh.port);
-    ASSERT_EQ("/tmp/host_key", config.getServerConfig().ssh.hostKeyPath);
+    ASSERT_EQ(tempDir.filePath("host_key"), config.getServerConfig().ssh.hostKeyPath);
     ASSERT_EQ("publickey,password", config.getServerConfig().ssh.authMethods);
     ASSERT_TRUE(config.getServerConfig().ssh.permitRootLogin);
     ASSERT_EQ(5, config.getServerConfig().ssh.maxAuthTries);
@@ -71,7 +70,7 @@ TEST(config_load_valid_file, "配置管理") {
     ASSERT_EQ(9000, config.getServerConfig().cluster.reverseTunnelAcceptTimeoutMs);
     ASSERT_EQ(12, config.getServerConfig().cluster.forwardTaskThreads);
     ASSERT_EQ(900, config.getServerConfig().cluster.bridgeIdleTimeoutSeconds);
-    ASSERT_EQ("/tmp/test_target_known_hosts",
+    ASSERT_EQ(tempDir.filePath("target_known_hosts"),
               config.getServerConfig().security.targetKnownHostsFile);
     ASSERT_FALSE(config.getServerConfig().security.targetHostKeyTrustOnFirstUse);
     
@@ -79,6 +78,7 @@ TEST(config_load_valid_file, "配置管理") {
 }
 
 TEST(config_load_invalid_file, "配置管理") {
+    TempDirectory tempDir;
     ConfigManager config;
     bool result = config.loadFromFile("/nonexistent/path/config.conf");
     // 即使主配置文件不存在，也会创建默认用户
@@ -87,23 +87,22 @@ TEST(config_load_invalid_file, "配置管理") {
 }
 
 TEST(config_default_values, "配置管理") {
+    TempDirectory tempDir;
+    const std::string userFile = tempDir.filePath("test_users_default.conf");
     // 创建空的配置文件，只设置用户文件路径
-    const char* testFile = "/tmp/test_config_default.conf";
+    const std::string testFile = tempDir.filePath("test_config_default.conf");
     std::ofstream file(testFile);
     file << "[security]\n";
-    file << "users_file = /tmp/test_users_default.conf\n";
+    file << "users_file = " << userFile << "\n";
     file.close();
     
     // 创建用户文件
-    std::ofstream userFile("/tmp/test_users_default.conf");
-    userFile << "testuser = 5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8\n";
-    userFile.close();
+    std::ofstream ufile(userFile);
+    ufile << "testuser = 5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8\n";
+    ufile.close();
     
     ConfigManager config;
     config.loadFromFile(testFile);
-    
-    std::remove(testFile);
-    std::remove("/tmp/test_users_default.conf");
     
     // 检查默认值
     ASSERT_EQ("0.0.0.0", config.getServerConfig().ssh.listenAddress);
@@ -125,31 +124,31 @@ TEST(config_default_values, "配置管理") {
     ASSERT_EQ(0, config.getServerConfig().security.maxConnectionsPerMinute);
     ASSERT_EQ("/var/lib/ssh_jump/target_known_hosts",
               config.getServerConfig().security.targetKnownHostsFile);
-    ASSERT_TRUE(config.getServerConfig().security.targetHostKeyTrustOnFirstUse);
+    ASSERT_FALSE(config.getServerConfig().security.targetHostKeyTrustOnFirstUse);
     
     return true;
 }
 
 TEST(config_parse_quoted_values, "配置管理") {
-    const char* testFile = "/tmp/test_config_quoted.conf";
+    TempDirectory tempDir;
+    const std::string userFile = tempDir.filePath("test_users_quoted.conf");
+    const std::string testFile = tempDir.filePath("test_config_quoted.conf");
     std::ofstream file(testFile);
     file << "[ssh]\n";
     file << "listen_address = \"192.168.1.1\"\n";
     file << "[logging]\n";
     file << "level = \"debug\"\n";
     file << "[security]\n";
-    file << "users_file = /tmp/test_users_quoted.conf\n";
+    file << "users_file = " << userFile << "\n";
     file.close();
     
-    std::ofstream userFile("/tmp/test_users_quoted.conf");
-    userFile << "admin = hash123\n";
-    userFile.close();
+    
+    std::ofstream ufile(userFile);
+    ufile << "admin = hash123\n";
+    ufile.close();
     
     ConfigManager config;
     bool result = config.loadFromFile(testFile);
-    
-    std::remove(testFile);
-    std::remove("/tmp/test_users_quoted.conf");
     
     ASSERT_TRUE(result);
     ASSERT_EQ("192.168.1.1", config.getServerConfig().ssh.listenAddress);
@@ -159,7 +158,9 @@ TEST(config_parse_quoted_values, "配置管理") {
 }
 
 TEST(config_parse_comments_and_empty_lines, "配置管理") {
-    const char* testFile = "/tmp/test_config_comments.conf";
+    TempDirectory tempDir;
+    const std::string userFile = tempDir.filePath("test_users_comments.conf");
+    const std::string testFile = tempDir.filePath("test_config_comments.conf");
     std::ofstream file(testFile);
     file << "# This is a comment\n";
     file << "\n";
@@ -171,18 +172,16 @@ TEST(config_parse_comments_and_empty_lines, "配置管理") {
     file << "[cluster]\n";
     file << "port = 7777\n";
     file << "[security]\n";
-    file << "users_file = /tmp/test_users_comments.conf\n";
+    file << "users_file = " << userFile << "\n";
     file.close();
     
-    std::ofstream userFile("/tmp/test_users_comments.conf");
-    userFile << "admin = hash123\n";
-    userFile.close();
+    
+    std::ofstream ufile(userFile);
+    ufile << "admin = hash123\n";
+    ufile.close();
     
     ConfigManager config;
     bool result = config.loadFromFile(testFile);
-    
-    std::remove(testFile);
-    std::remove("/tmp/test_users_comments.conf");
     
     ASSERT_TRUE(result);
     ASSERT_EQ(4444, config.getServerConfig().ssh.port);
@@ -192,25 +191,25 @@ TEST(config_parse_comments_and_empty_lines, "配置管理") {
 }
 
 TEST(config_validate_port_range, "配置管理") {
-    const char* testFile = "/tmp/test_config_port.conf";
+    TempDirectory tempDir;
+    const std::string userFile = tempDir.filePath("test_users_port.conf");
+    const std::string testFile = tempDir.filePath("test_config_port.conf");
     std::ofstream file(testFile);
     file << "[ssh]\n";
     file << "port = 22\n";
     file << "[cluster]\n";
     file << "port = 1\n";
     file << "[security]\n";
-    file << "users_file = /tmp/test_users_port.conf\n";
+    file << "users_file = " << userFile << "\n";
     file.close();
     
-    std::ofstream userFile("/tmp/test_users_port.conf");
-    userFile << "admin = hash123\n";
-    userFile.close();
+    
+    std::ofstream ufile(userFile);
+    ufile << "admin = hash123\n";
+    ufile.close();
     
     ConfigManager config;
     bool result = config.loadFromFile(testFile);
-    
-    std::remove(testFile);
-    std::remove("/tmp/test_users_port.conf");
     
     ASSERT_TRUE(result);
     ASSERT_EQ(22, config.getServerConfig().ssh.port);
@@ -220,34 +219,34 @@ TEST(config_validate_port_range, "配置管理") {
 }
 
 TEST(config_security_settings, "配置管理") {
-    const char* testFile = "/tmp/test_config_security.conf";
+    TempDirectory tempDir;
+    const std::string userFile = tempDir.filePath("test_users_security.conf");
+    const std::string testFile = tempDir.filePath("test_config_security.conf");
     std::ofstream file(testFile);
     file << "[security]\n";
     file << "command_audit = true\n";
     file << "allow_port_forwarding = false\n";
     file << "allow_sftp = false\n";
     file << "max_connections_per_minute = 120\n";
-    file << "users_file = /tmp/test_users_security.conf\n";
-    file << "target_known_hosts_file = /tmp/security_known_hosts\n";
+    file << "users_file = " << userFile << "\n";
+    file << "target_known_hosts_file = " << tempDir.filePath("security_known_hosts") << "\n";
     file << "target_host_key_trust_on_first_use = true\n";
     file.close();
     
-    std::ofstream userFile("/tmp/test_users_security.conf");
-    userFile << "admin = hash123\n";
-    userFile.close();
+    
+    std::ofstream ufile(userFile);
+    ufile << "admin = hash123\n";
+    ufile.close();
     
     ConfigManager config;
     bool result = config.loadFromFile(testFile);
-    
-    std::remove(testFile);
-    std::remove("/tmp/test_users_security.conf");
     
     ASSERT_TRUE(result);
     ASSERT_TRUE(config.getServerConfig().security.commandAudit);
     ASSERT_FALSE(config.getServerConfig().security.allowPortForwarding);
     ASSERT_FALSE(config.getServerConfig().security.allowSftp);
     ASSERT_EQ(120, config.getServerConfig().security.maxConnectionsPerMinute);
-    ASSERT_EQ("/tmp/security_known_hosts",
+    ASSERT_EQ(tempDir.filePath("security_known_hosts"),
               config.getServerConfig().security.targetKnownHostsFile);
     ASSERT_TRUE(config.getServerConfig().security.targetHostKeyTrustOnFirstUse);
     
@@ -255,32 +254,33 @@ TEST(config_security_settings, "配置管理") {
 }
 
 TEST(config_management_settings, "配置管理") {
-    const char* testFile = "/tmp/test_config_mgmt.conf";
+    TempDirectory tempDir;
+    const std::string userFile = tempDir.filePath("test_users_mgmt.conf");
+    const std::string testFile = tempDir.filePath("test_config_mgmt.conf");
     std::ofstream file(testFile);
     file << "[security]\n";
-    file << "users_file = /tmp/test_users_mgmt.conf\n";
+    file << "users_file = " << userFile << "\n";
     file << "[management]\n";
-    file << "child_nodes_file = /tmp/test_child_nodes.conf\n";
+    file << "child_nodes_file = " << tempDir.filePath("child_nodes.conf") << "\n";
     file.close();
 
-    std::ofstream userFile("/tmp/test_users_mgmt.conf");
-    userFile << "admin = hash123\n";
-    userFile.close();
+
+    std::ofstream ufile(userFile);
+    ufile << "admin = hash123\n";
+    ufile.close();
 
     ConfigManager config;
     bool result = config.loadFromFile(testFile);
 
-    std::remove(testFile);
-    std::remove("/tmp/test_users_mgmt.conf");
-
     ASSERT_TRUE(result);
-    ASSERT_EQ("/tmp/test_child_nodes.conf", config.getServerConfig().management.childNodesFile);
+    ASSERT_EQ(tempDir.filePath("child_nodes.conf"), config.getServerConfig().management.childNodesFile);
     return true;
 }
 
 TEST(config_cluster_reverse_tunnel_validate, "配置管理") {
-    const char* testFile = "/tmp/test_config_cluster_reverse_tunnel.conf";
-    const char* userFile = "/tmp/test_users_cluster_reverse_tunnel.conf";
+    TempDirectory tempDir;
+    const std::string userFile = tempDir.filePath("test_users_cluster_reverse_tunnel.conf");
+    const std::string testFile = tempDir.filePath("test_config_cluster_reverse_tunnel.conf");
     std::ofstream file(testFile);
     file << "[cluster]\n";
     file << "reverse_tunnel_port_start = 45000\n";
@@ -300,9 +300,6 @@ TEST(config_cluster_reverse_tunnel_validate, "配置管理") {
     ConfigManager config;
     bool loaded = config.loadFromFile(testFile);
 
-    std::remove(testFile);
-    std::remove(userFile);
-
     ASSERT_TRUE(loaded);
     ASSERT_EQ(45000, config.getServerConfig().cluster.reverseTunnelPortStart);
     ASSERT_EQ(45020, config.getServerConfig().cluster.reverseTunnelPortEnd);
@@ -315,8 +312,9 @@ TEST(config_cluster_reverse_tunnel_validate, "配置管理") {
 }
 
 TEST(config_cluster_reverse_tunnel_invalid_range, "配置管理") {
-    const char* testFile = "/tmp/test_config_cluster_reverse_tunnel_invalid.conf";
-    const char* userFile = "/tmp/test_users_cluster_reverse_tunnel_invalid.conf";
+    TempDirectory tempDir;
+    const std::string userFile = tempDir.filePath("test_users_cluster_reverse_tunnel_invalid.conf");
+    const std::string testFile = tempDir.filePath("test_config_cluster_reverse_tunnel_invalid.conf");
     std::ofstream file(testFile);
     file << "[cluster]\n";
     file << "reverse_tunnel_port_start = 46010\n";
@@ -332,17 +330,15 @@ TEST(config_cluster_reverse_tunnel_invalid_range, "配置管理") {
     ConfigManager config;
     bool loaded = config.loadFromFile(testFile);
 
-    std::remove(testFile);
-    std::remove(userFile);
-
     ASSERT_TRUE(loaded);
     ASSERT_FALSE(config.validate());
     return true;
 }
 
 TEST(config_cluster_forward_runtime_invalid, "配置管理") {
-    const char* testFile = "/tmp/test_config_cluster_forward_runtime_invalid.conf";
-    const char* userFile = "/tmp/test_users_cluster_forward_runtime_invalid.conf";
+    TempDirectory tempDir;
+    const std::string userFile = tempDir.filePath("test_users_cluster_forward_runtime_invalid.conf");
+    const std::string testFile = tempDir.filePath("test_config_cluster_forward_runtime_invalid.conf");
 
     std::ofstream file(testFile);
     file << "[cluster]\n";
@@ -359,17 +355,15 @@ TEST(config_cluster_forward_runtime_invalid, "配置管理") {
     ConfigManager config;
     bool loaded = config.loadFromFile(testFile);
 
-    std::remove(testFile);
-    std::remove(userFile);
-
     ASSERT_TRUE(loaded);
     ASSERT_FALSE(config.validate());
     return true;
 }
 
 TEST(config_security_rate_limit_invalid, "配置管理") {
-    const char* testFile = "/tmp/test_config_security_rate_limit_invalid.conf";
-    const char* userFile = "/tmp/test_users_security_rate_limit_invalid.conf";
+    TempDirectory tempDir;
+    const std::string userFile = tempDir.filePath("test_users_security_rate_limit_invalid.conf");
+    const std::string testFile = tempDir.filePath("test_config_security_rate_limit_invalid.conf");
 
     std::ofstream file(testFile);
     file << "[security]\n";
@@ -384,17 +378,15 @@ TEST(config_security_rate_limit_invalid, "配置管理") {
     ConfigManager config;
     bool loaded = config.loadFromFile(testFile);
 
-    std::remove(testFile);
-    std::remove(userFile);
-
     ASSERT_TRUE(loaded);
     ASSERT_FALSE(config.validate());
     return true;
 }
 
 TEST(config_security_target_known_hosts_invalid, "配置管理") {
-    const char* testFile = "/tmp/test_config_security_target_known_hosts_invalid.conf";
-    const char* userFile = "/tmp/test_users_security_target_known_hosts_invalid.conf";
+    TempDirectory tempDir;
+    const std::string userFile = tempDir.filePath("test_users_security_target_known_hosts_invalid.conf");
+    const std::string testFile = tempDir.filePath("test_config_security_target_known_hosts_invalid.conf");
 
     std::ofstream file(testFile);
     file << "[security]\n";
@@ -409,9 +401,6 @@ TEST(config_security_target_known_hosts_invalid, "配置管理") {
     ConfigManager config;
     bool loaded = config.loadFromFile(testFile);
 
-    std::remove(testFile);
-    std::remove(userFile);
-
     ASSERT_TRUE(loaded);
     ASSERT_FALSE(config.validate());
     return true;
@@ -421,8 +410,9 @@ TEST(config_security_target_known_hosts_invalid, "配置管理") {
 // 用户认证功能测试
 // ============================================
 TEST(config_user_auth_password, "配置管理") {
-    const char* testFile = "/tmp/test_config_user_auth.conf";
-    const char* userFile = "/tmp/test_users_auth.conf";
+    TempDirectory tempDir;
+    const std::string userFile = tempDir.filePath("test_users_auth.conf");
+    const std::string testFile = tempDir.filePath("test_config_user_auth.conf");
     
     std::ofstream configFile(testFile);
     configFile << "[security]\n";
@@ -438,9 +428,6 @@ TEST(config_user_auth_password, "配置管理") {
     
     ConfigManager config;
     bool result = config.loadFromFile(testFile);
-    
-    std::remove(testFile);
-    std::remove(userFile);
     
     ASSERT_TRUE(result);
     
@@ -461,8 +448,9 @@ TEST(config_user_auth_password, "配置管理") {
 }
 
 TEST(config_user_auth_publickey, "配置管理") {
-    const char* testFile = "/tmp/test_config_pubkey.conf";
-    const char* userFile = "/tmp/test_users_pubkey.conf";
+    TempDirectory tempDir;
+    const std::string userFile = tempDir.filePath("test_users_pubkey.conf");
+    const std::string testFile = tempDir.filePath("test_config_pubkey.conf");
 
     std::ofstream configFile(testFile);
     configFile << "[security]\n";
@@ -480,9 +468,6 @@ TEST(config_user_auth_publickey, "配置管理") {
     ConfigManager config;
     config.loadFromFile(testFile);
 
-    std::remove(testFile);
-    std::remove(userFile);
-
     // 测试公钥验证（现在仅使用完全匹配，移除了不安全的后缀匹配）
     ASSERT_TRUE(config.verifyUserPublicKey("admin", "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890"));  // 完全匹配
     ASSERT_FALSE(config.verifyUserPublicKey("admin", "prefix-abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890"));  // 后缀匹配已禁用
@@ -494,8 +479,9 @@ TEST(config_user_auth_publickey, "配置管理") {
 }
 
 TEST(config_user_auth_sha256_fingerprint_format, "配置管理") {
-    const char* testFile = "/tmp/test_config_pubkey_sha256.conf";
-    const char* userFile = "/tmp/test_users_pubkey_sha256.conf";
+    TempDirectory tempDir;
+    const std::string userFile = tempDir.filePath("test_users_pubkey_sha256.conf");
+    const std::string testFile = tempDir.filePath("test_config_pubkey_sha256.conf");
 
     std::ofstream configFile(testFile);
     configFile << "[security]\n";
@@ -516,15 +502,13 @@ TEST(config_user_auth_sha256_fingerprint_format, "配置管理") {
 
     ASSERT_TRUE(config.verifyUserPublicKey("admin", "SHA256:abcDEF123456"));
     ASSERT_FALSE(config.verifyUserPublicKey("admin", "SHA256:other"));
-
-    std::remove(testFile);
-    std::remove(userFile);
     return true;
 }
 
 TEST(config_user_auth_openssh_key_normalization, "配置管理") {
-    const char* testFile = "/tmp/test_config_pubkey_openssh.conf";
-    const char* userFile = "/tmp/test_users_pubkey_openssh.conf";
+    TempDirectory tempDir;
+    const std::string userFile = tempDir.filePath("test_users_pubkey_openssh.conf");
+    const std::string testFile = tempDir.filePath("test_config_pubkey_openssh.conf");
 
     std::ofstream configFile(testFile);
     configFile << "[security]\n";
@@ -552,15 +536,13 @@ TEST(config_user_auth_openssh_key_normalization, "配置管理") {
 
     ASSERT_TRUE(config.verifyUserPublicKey("admin", expectedFingerprint));
     ASSERT_FALSE(config.verifyUserPublicKey("admin", "0000"));
-
-    std::remove(testFile);
-    std::remove(userFile);
     return true;
 }
 
 TEST(config_default_admin_user, "配置管理") {
-    const char* testFile = "/tmp/test_config_default_admin.conf";
-    const char* userFile = "/tmp/test_users_nonexistent.conf";
+    TempDirectory tempDir;
+    const std::string userFile = tempDir.filePath("test_users_nonexistent.conf");
+    const std::string testFile = tempDir.filePath("test_config_default_admin.conf");
 
     std::ofstream configFile(testFile);
     configFile << "[security]\n";
@@ -568,12 +550,9 @@ TEST(config_default_admin_user, "配置管理") {
     configFile.close();
 
     // 确保用户文件不存在
-    std::remove(userFile);
 
     ConfigManager config;
     bool result = config.loadFromFile(testFile);
-
-    std::remove(testFile);
 
     // 当用户文件不存在时，不会创建默认用户（安全行为）
     // loadFromFile 会返回 true（配置文件加载成功），但没有用户
@@ -585,7 +564,8 @@ TEST(config_default_admin_user, "配置管理") {
 }
 
 TEST(config_load_users_from_file, "配置管理") {
-    const char* userFile = "/tmp/test_load_users.conf";
+    TempDirectory tempDir;
+    const std::string userFile = tempDir.filePath("test_load_users.conf");
     
     std::ofstream ufile(userFile);
     ufile << "# User configuration file\n";
@@ -598,8 +578,6 @@ TEST(config_load_users_from_file, "配置管理") {
     ConfigManager config;
     bool result = config.loadUsers(userFile);
     
-    std::remove(userFile);
-    
     ASSERT_TRUE(result);
     ASSERT_TRUE(config.userExists("admin"));
     ASSERT_TRUE(config.userExists("developer"));
@@ -610,11 +588,12 @@ TEST(config_load_users_from_file, "配置管理") {
 }
 
 TEST(config_validate_config, "配置管理") {
+    TempDirectory tempDir;
+    const std::string userFile = tempDir.filePath("test_users_validate.conf");
     ConfigManager config;
     
     // 创建有效的配置
-    const char* testFile = "/tmp/test_config_validate.conf";
-    const char* userFile = "/tmp/test_users_validate.conf";
+    const std::string testFile = tempDir.filePath("test_config_validate.conf");
     
     std::ofstream configFile(testFile);
     configFile << "[ssh]\n";
@@ -631,9 +610,6 @@ TEST(config_validate_config, "配置管理") {
     
     config.loadFromFile(testFile);
     
-    std::remove(testFile);
-    std::remove(userFile);
-    
     // 验证配置
     ASSERT_TRUE(config.validate());
     
@@ -641,6 +617,7 @@ TEST(config_validate_config, "配置管理") {
 }
 
 TEST(config_validate_creates_default_user, "配置管理") {
+    TempDirectory tempDir;
     ConfigManager config;
 
     // 不加载任何配置，直接验证
@@ -654,16 +631,16 @@ TEST(config_validate_creates_default_user, "配置管理") {
 }
 
 TEST(config_user_disabled, "配置管理") {
+    TempDirectory tempDir;
+    const std::string userFile = tempDir.filePath("test_users_disabled.conf");
     ConfigManager config;
     
-    const char* userFile = "/tmp/test_users_disabled.conf";
     std::ofstream ufile(userFile);
     ufile << "active_user = cb833cb6970bf0bb79cdd93bfb7e301084ffe39d0636df9540eab27b8bff498c\n";
     ufile << "disabled_user = cb833cb6970bf0bb79cdd93bfb7e301084ffe39d0636df9540eab27b8bff498c:disabled\n";
     ufile.close();
     
     config.loadUsers(userFile);
-    std::remove(userFile);
     
     // 激活用户可以认证
     ASSERT_TRUE(config.verifyUserPassword("active_user", "unit-test-fixture-only"));
@@ -677,8 +654,9 @@ TEST(config_user_disabled, "配置管理") {
 }
 
 TEST(config_validate_auth_methods_invalid, "配置管理") {
-    const char* testFile = "/tmp/test_config_auth_methods_invalid.conf";
-    const char* userFile = "/tmp/test_users_auth_methods_invalid.conf";
+    TempDirectory tempDir;
+    const std::string userFile = tempDir.filePath("test_users_auth_methods_invalid.conf");
+    const std::string testFile = tempDir.filePath("test_config_auth_methods_invalid.conf");
 
     std::ofstream file(testFile);
     file << "[ssh]\n";
@@ -694,15 +672,13 @@ TEST(config_validate_auth_methods_invalid, "配置管理") {
     ConfigManager config;
     bool loaded = config.loadFromFile(testFile);
 
-    std::remove(testFile);
-    std::remove(userFile);
-
     ASSERT_TRUE(loaded);
     ASSERT_FALSE(config.validate());
     return true;
 }
 
 TEST(config_verify_pbkdf2_invalid_iterations, "配置管理") {
+    TempDirectory tempDir;
     ConfigManager config;
     config.updateServerConfig([](ServerConfig& serverConfig) {
         UserAuthInfo user;
@@ -717,8 +693,8 @@ TEST(config_verify_pbkdf2_invalid_iterations, "配置管理") {
 }
 
 TEST(config_crud_persists_users_file, "配置管理") {
-    const char* userFile = "/tmp/test_users_persist.conf";
-    std::remove(userFile);
+    TempDirectory tempDir;
+    const std::string userFile = tempDir.filePath("test_users_persist.conf");
 
     ConfigManager config;
     config.updateServerConfig([&](ServerConfig& serverConfig) {
@@ -763,7 +739,5 @@ TEST(config_crud_persists_users_file, "配置管理") {
     ConfigManager deleted;
     ASSERT_TRUE(deleted.loadUsers(userFile));
     ASSERT_FALSE(deleted.getUser("persisted").has_value());
-
-    std::remove(userFile);
     return true;
 }

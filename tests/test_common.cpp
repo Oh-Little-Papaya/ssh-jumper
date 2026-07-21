@@ -7,8 +7,41 @@
 #include "../include/common.h"
 #include <libssh/libssh.h>
 #include <libssh/server.h>
+#include <fstream>
 
 using namespace sshjump;
+
+// ============================================
+// TempDirectory 测试
+// ============================================
+TEST(temp_directory_basic, "通用工具") {
+    std::string path;
+    {
+        TempDirectory tempDir;
+        path = tempDir.path();
+        ASSERT_FALSE(path.empty());
+        ASSERT_TRUE(std::filesystem::exists(path));
+        ASSERT_TRUE(std::filesystem::is_directory(path));
+        
+        // 可以在目录中创建文件
+        std::string filePath = tempDir.filePath("test.txt");
+        std::ofstream file(filePath);
+        ASSERT_TRUE(file.is_open());
+        file << "hello";
+        file.close();
+        ASSERT_TRUE(std::filesystem::exists(filePath));
+    }
+    // 析构后目录应被清理
+    ASSERT_FALSE(std::filesystem::exists(path));
+    return true;
+}
+
+TEST(temp_directory_unique_paths, "通用工具") {
+    TempDirectory tempDir1;
+    TempDirectory tempDir2;
+    ASSERT_NE(tempDir1.path(), tempDir2.path());
+    return true;
+}
 
 // ============================================
 // Buffer 测试
