@@ -121,15 +121,23 @@ void EpollEventLoop::modifyHandler(int fd, EventType events) {
     struct epoll_event ev;
     ev.data.fd = fd;
     ev.events = 0;
-    
+
     if (events & EventType::READ) ev.events |= EPOLLIN;
     if (events & EventType::WRITE) ev.events |= EPOLLOUT;
     if (events & EventType::ERROR) ev.events |= EPOLLERR;
     if (events & EventType::HUP) ev.events |= EPOLLHUP;
-    
+
     ev.events |= EPOLLET;
-    
-    epoll_ctl(epollFd_, EPOLL_CTL_MOD, fd, &ev);
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (handlers_.find(fd) == handlers_.end()) {
+        LOG_WARN("modifyHandler called for unknown fd=" + std::to_string(fd));
+        return;
+    }
+
+    if (epoll_ctl(epollFd_, EPOLL_CTL_MOD, fd, &ev) < 0) {
+        LOG_ERROR("Failed to modify fd in epoll: " + std::string(strerror(errno)));
+    }
 }
 
 // ============================================

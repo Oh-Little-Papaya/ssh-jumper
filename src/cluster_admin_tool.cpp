@@ -1,4 +1,5 @@
 #include "cluster_manager.h"
+#include "tls_transport.h"
 
 #include <nlohmann/json.hpp>
 
@@ -15,6 +16,22 @@ constexpr int kDefaultPort = sshjump::DEFAULT_CLUSTER_PORT;
 constexpr int kIoTimeoutMs = 10000;
 constexpr uint32_t kMaxMessageSize = 10 * 1024 * 1024;
 
+struct Connection {
+    int fd = -1;
+    std::unique_ptr<sshjump::TlsTransport> tls;
+};
+
+std::string readTokenFromFile(const std::string& path) {
+    std::ifstream file(path);
+    if (!file.is_open()) {
+        std::cerr << "Failed to read token file: " << path << '\n';
+        return "";
+    }
+    std::string token((std::istreambuf_iterator<char>(file)),
+                      std::istreambuf_iterator<char>());
+    return sshjump::trimString(token);
+}
+
 void printHelp(const char* program) {
     std::cout << "SSH Jump Cluster Admin Tool\n\n"
               << "Node commands:\n"
@@ -26,20 +43,22 @@ void printHelp(const char* program) {
               << "User commands:\n"
               << "  " << program << " --list-users --admin-token <token> [--server <addr>] [--port <port>]\n"
               << "  " << program << " --get-user <username> --admin-token <token> [--server <addr>] [--port <port>]\n"
-              << "  " << program << " --add-user <username> --admin-token <token> (--password <pwd> | --password-hash <hash>) [--public-key <key>] [--must-change] [--enabled|--disabled]\n"
-              << "  " << program << " --update-user <username> --admin-token <token> [--password <pwd>] [--password-hash <hash>] [--public-key <key>|--clear-public-key] [--must-change|--no-must-change] [--enabled|--disabled]\n"
+              << "  " << program << " --add-user <username> --admin-token <token> --password <pwd> [--public-key <key>] [--must-change] [--enabled|--disabled]\n"
+              << "  " << program << " --update-user <username> --admin-token <token> [--password <pwd>] [--public-key <key>|--clear-public-key] [--must-change|--no-must-change] [--enabled|--disabled]\n"
               << "  " << program << " --delete-user <username> --admin-token <token> [--server <addr>] [--port <port>]\n\n"
               << "Options:\n"
               << "  --server <addr>          Cluster server address (default: 127.0.0.1)\n"
               << "  --port <port>            Cluster server port (default: 8888)\n"
               << "  --admin-token <token>    Admin API token\n"
+              << "  --admin-token-file <path> Read admin token from file\n"
               << "  --token <token>          Alias of --admin-token (backward compatible)\n"
               << "  --ip <ip>                Node IP address\n"
               << "  --hostname <name>        Node hostname\n"
               << "  --node-token <token>     Node token for agent registration\n"
               << "  --password <pwd>         User password (encrypted transport; server hashes)\n"
-              << "  --password-hash <hash>   User password hash (PBKDF2$... or SHA256 hex)\n"
+              << "  --password-file <path>   Read user password from file\n"
               << "  --public-key <key>       User public key\n"
+              << "  --tls-ca <path>          Use TLS and verify server with the given CA\n"
               << "  --clear-public-key       Clear user public key\n"
               << "  --must-change            Force password change on next login\n"
               << "  --no-must-change         Disable force password change\n"
@@ -48,10 +67,14 @@ void printHelp(const char* program) {
               << "  --help                   Show help\n";
 }
 
-bool sendAll(int fd, const uint8_t* data, size_t len) {
+bool sendAll(Connection& conn, const uint8_t* data, size_t len) {
+    if (conn.tls) {
+        return conn.tls->writeAll(data, static_cast<int>(len), kIoTimeoutMs);
+    }
+
     size_t offset = 0;
     while (offset < len) {
-        ssize_t n = send(fd, data + offset, len - offset, MSG_NOSIGNAL);
+        ssize_t n = send(conn.fd, data + offset, len - offset, MSG_NOSIGNAL);
         if (n > 0) {
             offset += static_cast<size_t>(n);
             continue;
@@ -64,15 +87,19 @@ bool sendAll(int fd, const uint8_t* data, size_t len) {
     return true;
 }
 
-bool recvWithTimeout(int fd, uint8_t* data, size_t len, int timeoutMs) {
+bool recvWithTimeout(Connection& conn, uint8_t* data, size_t len, int timeoutMs) {
+    if (conn.tls) {
+        return conn.tls->readAll(data, static_cast<int>(len), timeoutMs);
+    }
+
     size_t offset = 0;
     while (offset < len) {
-        struct pollfd pfd{fd, POLLIN, 0};
+        struct pollfd pfd{conn.fd, POLLIN, 0};
         int ret = poll(&pfd, 1, timeoutMs);
         if (ret <= 0) {
             return false;
         }
-        ssize_t n = recv(fd, data + offset, len - offset, 0);
+        ssize_t n = recv(conn.fd, data + offset, len - offset, 0);
         if (n > 0) {
             offset += static_cast<size_t>(n);
             continue;
@@ -85,7 +112,9 @@ bool recvWithTimeout(int fd, uint8_t* data, size_t len, int timeoutMs) {
     return true;
 }
 
-int connectToServer(const std::string& host, int port) {
+Connection connectToServer(const std::string& host, int port, const std::string& caFile) {
+    Connection conn;
+
     struct addrinfo hints;
     struct addrinfo* result = nullptr;
     std::memset(&hints, 0, sizeof(hints));
@@ -93,32 +122,55 @@ int connectToServer(const std::string& host, int port) {
     hints.ai_socktype = SOCK_STREAM;
 
     const std::string service = std::to_string(port);
-    if (getaddrinfo(host.c_str(), service.c_str(), &hints, &result) != 0 || !result) {
-        return -1;
+    if (getaddrinfo(host.c_str(), service.c_str(), &hints, &result) != 0 || result == nullptr) {
+        return conn;
     }
 
-    int fd = -1;
     for (auto* ai = result; ai != nullptr; ai = ai->ai_next) {
-        fd = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
-        if (fd < 0) {
+        conn.fd = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
+        if (conn.fd < 0) {
             continue;
         }
 
-        if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) {
+        if (connect(conn.fd, ai->ai_addr, ai->ai_addrlen) == 0) {
             break;
         }
 
-        close(fd);
-        fd = -1;
+        close(conn.fd);
+        conn.fd = -1;
     }
 
     freeaddrinfo(result);
-    return fd;
+
+    if (conn.fd < 0) {
+        return conn;
+    }
+
+    if (!caFile.empty()) {
+        auto ctx = sshjump::createClientTlsContext(caFile);
+        if (!ctx) {
+            close(conn.fd);
+            conn.fd = -1;
+            return conn;
+        }
+
+        conn.tls = std::make_unique<sshjump::TlsTransport>();
+        if (!conn.tls->setupClient(ctx.get(), conn.fd) ||
+            !conn.tls->handshake(kIoTimeoutMs)) {
+            std::cerr << "TLS handshake with cluster server failed\n";
+            conn.tls.reset();
+            close(conn.fd);
+            conn.fd = -1;
+            return conn;
+        }
+    }
+
+    return conn;
 }
 
-bool receiveMessage(int fd, sshjump::AgentMessage& msg) {
+bool receiveMessage(Connection& conn, sshjump::AgentMessage& msg) {
     uint8_t header[9] = {0};
-    if (!recvWithTimeout(fd, header, sizeof(header), kIoTimeoutMs)) {
+    if (!recvWithTimeout(conn, header, sizeof(header), kIoTimeoutMs)) {
         return false;
     }
 
@@ -137,7 +189,7 @@ bool receiveMessage(int fd, sshjump::AgentMessage& msg) {
 
     if (payloadLen > 0) {
         std::vector<uint8_t> payload(payloadLen, 0);
-        if (!recvWithTimeout(fd, payload.data(), payload.size(), kIoTimeoutMs)) {
+        if (!recvWithTimeout(conn, payload.data(), payload.size(), kIoTimeoutMs)) {
             return false;
         }
         raw.insert(raw.end(), payload.begin(), payload.end());
@@ -180,6 +232,7 @@ bool isUserCommand(const std::string& cmd) {
 } // namespace
 
 int main(int argc, char* argv[]) {
+    try {
     if (argc < 2) {
         printHelp(argv[0]);
         return 1;
@@ -189,6 +242,7 @@ int main(int argc, char* argv[]) {
     std::string server = "127.0.0.1";
     int port = kDefaultPort;
     std::string adminToken;
+    std::string tlsCaFile;
 
     std::string agentId;
     std::string ipAddress;
@@ -200,10 +254,8 @@ int main(int argc, char* argv[]) {
 
     std::string username;
     std::string password;
-    std::string passwordHash;
     std::string publicKey;
     bool hasPassword = false;
-    bool hasPasswordHash = false;
     bool hasPublicKey = false;
     bool clearPublicKey = false;
     bool hasMustChange = false;
@@ -281,6 +333,18 @@ int main(int argc, char* argv[]) {
             adminToken = argv[++i];
             continue;
         }
+        if (arg == "--admin-token-file" && i + 1 < argc) {
+            std::string token = readTokenFromFile(argv[++i]);
+            if (token.empty()) {
+                return 1;
+            }
+            adminToken = token;
+            continue;
+        }
+        if (arg == "--tls-ca" && i + 1 < argc) {
+            tlsCaFile = argv[++i];
+            continue;
+        }
 
         if (arg == "--ip" && i + 1 < argc) {
             ipAddress = argv[++i];
@@ -303,9 +367,12 @@ int main(int argc, char* argv[]) {
             hasPassword = true;
             continue;
         }
-        if (arg == "--password-hash" && i + 1 < argc) {
-            passwordHash = argv[++i];
-            hasPasswordHash = true;
+        if (arg == "--password-file" && i + 1 < argc) {
+            password = readTokenFromFile(argv[++i]);
+            if (password.empty()) {
+                return 1;
+            }
+            hasPassword = true;
             continue;
         }
         if (arg == "--public-key" && i + 1 < argc) {
@@ -351,7 +418,14 @@ int main(int argc, char* argv[]) {
     }
 
     if (adminToken.empty()) {
-        std::cerr << "--admin-token is required\n";
+        const char* envToken = std::getenv("SSH_JUMP_ADMIN_TOKEN");
+        if (envToken != nullptr && envToken[0] != '\0') {
+            adminToken = sshjump::trimString(envToken);
+        }
+    }
+
+    if (adminToken.empty()) {
+        std::cerr << "--admin-token is required (or --admin-token-file / SSH_JUMP_ADMIN_TOKEN env)\n";
         return 1;
     }
 
@@ -377,12 +451,12 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    if (cmd == "create_user" && !hasPassword && !hasPasswordHash) {
-        std::cerr << "--add-user requires --password or --password-hash\n";
+    if (cmd == "create_user" && !hasPassword) {
+        std::cerr << "--add-user requires --password\n";
         return 1;
     }
 
-    if (cmd == "update_user" && !hasPassword && !hasPasswordHash && !hasPublicKey && !clearPublicKey &&
+    if (cmd == "update_user" && !hasPassword && !hasPublicKey && !clearPublicKey &&
         !hasMustChange && !hasEnabled) {
         std::cerr << "--update-user requires at least one update option\n";
         return 1;
@@ -412,9 +486,6 @@ int main(int argc, char* argv[]) {
     }
     if (hasPassword) {
         req["password"] = password;
-    }
-    if (hasPasswordHash) {
-        req["passwordHash"] = passwordHash;
     }
     if (hasPublicKey) {
         req["publicKey"] = publicKey;
@@ -448,8 +519,8 @@ int main(int argc, char* argv[]) {
         {"tag", tagHex}
     };
 
-    int fd = connectToServer(server, port);
-    if (fd < 0) {
+    Connection conn = connectToServer(server, port, tlsCaFile);
+    if (conn.fd < 0) {
         std::cerr << "Failed to connect to " << server << ":" << port << "\n";
         return 1;
     }
@@ -457,26 +528,53 @@ int main(int argc, char* argv[]) {
     const sshjump::AgentMessage request =
         sshjump::AgentMessage::create(sshjump::AgentMessageType::COMMAND, wireReq.dump());
     const auto raw = request.serialize();
-    if (!sendAll(fd, raw.data(), raw.size())) {
-        close(fd);
+    if (!sendAll(conn, raw.data(), raw.size())) {
+        if (conn.tls) conn.tls->shutdown();
+        close(conn.fd);
         std::cerr << "Failed to send command\n";
         return 1;
     }
 
     sshjump::AgentMessage response;
-    if (!receiveMessage(fd, response)) {
-        close(fd);
+    if (!receiveMessage(conn, response)) {
+        if (conn.tls) conn.tls->shutdown();
+        close(conn.fd);
         std::cerr << "Failed to receive response\n";
         return 1;
     }
-    close(fd);
+    if (conn.tls) conn.tls->shutdown();
+    close(conn.fd);
 
     if (response.type != sshjump::AgentMessageType::RESPONSE) {
         std::cerr << "Unexpected response type\n";
         return 1;
     }
 
-    const std::string& payload = response.payload;
+    std::string payload = response.payload;
+
+    // 尝试解密加密响应（如果服务端启用了响应加密）
+    auto decryptResponse = [&](std::string& plaintext) -> bool {
+        try {
+            json wire = json::parse(payload);
+            if (!wire.is_object() || !wire.contains("secure")) {
+                return false;
+            }
+            const auto& s = wire["secure"];
+            return sshjump::decryptWithTokenAesGcm(
+                sshjump::trimString(s.value("salt", "")),
+                sshjump::trimString(s.value("iv", "")),
+                sshjump::trimString(s.value("ciphertext", "")),
+                sshjump::trimString(s.value("tag", "")),
+                adminToken, plaintext);
+        } catch (const std::exception&) {
+            return false;
+        }
+    };
+    std::string decrypted;
+    if (decryptResponse(decrypted)) {
+        payload = decrypted;
+    }
+
     if (payload.rfind("ERR:", 0) == 0) {
         std::cerr << payload.substr(4) << "\n";
         return 1;
@@ -551,4 +649,11 @@ int main(int argc, char* argv[]) {
 
     printUser(resp);
     return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "Error: unhandled exception: " << e.what() << "\n";
+        return 1;
+    } catch (...) {
+        std::cerr << "Error: unhandled unknown exception\n";
+        return 1;
+    }
 }

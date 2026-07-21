@@ -20,6 +20,7 @@
 #include "config_manager.h"
 
 #include <getopt.h>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <sstream>
@@ -39,6 +40,18 @@ void signalHandler(int sig) {
     g_running = 0;
 }
 
+// 从文件读取 token（去除首尾空白和换行）
+std::string readTokenFromFile(const std::string& path) {
+    std::ifstream file(path);
+    if (!file.is_open()) {
+        std::cerr << "Failed to read token file: " << path << '\n';
+        return "";
+    }
+    std::string token((std::istreambuf_iterator<char>(file)),
+                      std::istreambuf_iterator<char>());
+    return trimString(token);
+}
+
 // 打印帮助信息
 void printUsage(const char* program) {
     std::cout << "Usage: " << program << " [options]\n"
@@ -50,17 +63,22 @@ void printUsage(const char* program) {
               << "      --user <name:password>             Add user from CLI (repeatable)\n"
               << "      --user-hash <name:hash>            Add user hash from CLI (repeatable)\n"
               << "      --token <token>                    Shared cluster token for all agents\n"
+              << "      --token-file <path>                Read shared cluster token from file\n"
               << "      --admin-token <token>              Admin API token (for cluster admin tool)\n"
+              << "      --admin-token-file <path>          Read admin token from file\n"
+              << "      --cluster-tls-cert <path>          Cluster control channel TLS certificate\n"
+              << "      --cluster-tls-key <path>           Cluster control channel TLS private key\n"
+              << "      --cluster-tls-ca <path>            Cluster control channel client CA (enables mTLS)\n"
               << "      --host-key-path <path>             Persistent SSH host key path\n"
               << "      --users-file <path>                Persisted users file (default: /etc/ssh_jump/users.conf)\n"
               << "      --agent-token-file <path>          Persisted agent token file (default: /etc/ssh_jump/agent_tokens.conf)\n"
               << "      --child-node <id:addr[:ssh[:cluster[:name]]]> Add child node from CLI (repeatable, IPv6 use [addr])\n"
-              << "      --default-target-user <user>       Default target SSH user (default: root)\n"
+              << "      --default-target-user <user>       Default target SSH user (required)\n"
               << "      --default-target-password <pass>   Default target SSH password\n"
               << "      --default-target-private-key <path>    Default target private key path\n"
               << "      --default-target-key-password <pass>   Default target key password\n"
               << "      --target-known-hosts-file <path>   Target known_hosts file (default: /var/lib/ssh_jump/target_known_hosts)\n"
-              << "      --target-host-key-trust-on-first-use <true|false> Accept new target host keys automatically (default: true)\n"
+              << "      --target-host-key-trust-on-first-use <true|false> Accept new target host keys automatically (default: false)\n"
               << "      --reverse-tunnel-port-start <port> Reverse tunnel port pool start (default: 38000)\n"
               << "      --reverse-tunnel-port-end <port>   Reverse tunnel port pool end (default: 38199)\n"
               << "      --reverse-tunnel-retries <n>       Reverse tunnel retries (default: 3)\n"
@@ -127,6 +145,9 @@ bool daemonize() {
         return false;
     }
 
+    // 限制守护进程创建文件的默认权限
+    umask(0077);
+
     close(STDIN_FILENO);
     close(STDOUT_FILENO);
     close(STDERR_FILENO);
@@ -139,6 +160,17 @@ bool daemonize() {
         LOG_ERROR("Failed to redirect standard streams");
         return false;
     }
+
+    // 确保标准 FD 被正确重定向，而不是依赖 open 恰好返回 0/1/2
+    if (dup2(fd0, STDIN_FILENO) < 0 || dup2(fd1, STDOUT_FILENO) < 0 ||
+        dup2(fd2, STDERR_FILENO) < 0) {
+        LOG_ERROR("Failed to dup2 standard streams");
+        return false;
+    }
+
+    if (fd0 > STDERR_FILENO) close(fd0);
+    if (fd1 > STDERR_FILENO) close(fd1);
+    if (fd2 > STDERR_FILENO) close(fd2);
 
     return true;
 }
@@ -166,7 +198,7 @@ bool createPidFile(const std::string& path) {
         LOG_ERROR("Failed to create PID file: " + path);
         return false;
     }
-    file << getpid() << std::endl;
+    file << getpid() << '\n';
     file.close();
     return true;
 }
@@ -185,7 +217,7 @@ std::string defaultPidFilePath() {
     }
 
     const char* runtimeDir = std::getenv("XDG_RUNTIME_DIR");
-    if (runtimeDir && runtimeDir[0] != '\0') {
+    if (runtimeDir != nullptr && runtimeDir[0] != '\0') {
         return std::string(runtimeDir) + "/ssh_jump.pid";
     }
 
@@ -241,7 +273,7 @@ bool parseChildNodeSpec(const std::string& spec, ChildNodeInfo& node) {
     }
 
     const auto fields = splitString(tail, ':');
-    if (fields.size() >= 1 && !trimString(fields[0]).empty()) {
+    if (!fields.empty() && !trimString(fields[0]).empty()) {
         node.sshPort = safeStringToInt(trimString(fields[0]), DEFAULT_SSH_PORT);
     }
     if (fields.size() >= 2 && !trimString(fields[1]).empty()) {
@@ -260,11 +292,14 @@ bool parseChildNodeSpec(const std::string& spec, ChildNodeInfo& node) {
 bool generateAndExportHostKey(enum ssh_keytypes_e keyType, int bits, const std::string& keyPath) {
     ssh_key key = nullptr;
     int rc = ssh_pki_generate(keyType, bits, &key);
-    if (rc != SSH_OK || !key) {
+    if (rc != SSH_OK || key == nullptr) {
         return false;
     }
 
+    // 避免私钥在创建瞬间被其他用户读取
+    const mode_t oldUmask = umask(0077);
     rc = ssh_pki_export_privkey_file(key, nullptr, nullptr, nullptr, keyPath.c_str());
+    umask(oldUmask);
     ssh_key_free(key);
 
     if (rc != SSH_OK) {
@@ -281,12 +316,12 @@ std::string defaultHostKeyPath() {
     }
 
     const char* stateHome = std::getenv("XDG_STATE_HOME");
-    if (stateHome && stateHome[0] != '\0') {
+    if (stateHome != nullptr && stateHome[0] != '\0') {
         return std::string(stateHome) + "/ssh_jump/host_key";
     }
 
     const char* home = std::getenv("HOME");
-    if (home && home[0] != '\0') {
+    if (home != nullptr && home[0] != '\0') {
         return std::string(home) + "/.local/state/ssh_jump/host_key";
     }
 
@@ -305,12 +340,16 @@ bool ensurePersistentHostKeys(const std::string& hostKeyPath) {
         return false;
     }
 
+    // 私钥目录和文件在创建时都应限制权限
+    const mode_t oldUmask = umask(0077);
+
     std::error_code ec;
     const fs::path keyPath(hostKeyPath);
     const fs::path parentPath = keyPath.parent_path();
     if (!parentPath.empty()) {
         fs::create_directories(parentPath, ec);
         if (ec) {
+            umask(oldUmask);
             LOG_ERROR("Failed to create host key directory: " +
                       parentPath.string() + ", err=" + ec.message());
             return false;
@@ -321,6 +360,7 @@ bool ensurePersistentHostKeys(const std::string& hostKeyPath) {
     if (!isUsableRegularFile(hostKeyPath)) {
         LOG_INFO("Generating persistent RSA host key: " + hostKeyPath);
         if (!generateAndExportHostKey(SSH_KEYTYPE_RSA, 3072, hostKeyPath)) {
+            umask(oldUmask);
             LOG_ERROR("Failed to generate RSA host key: " + hostKeyPath);
             return false;
         }
@@ -338,6 +378,7 @@ bool ensurePersistentHostKeys(const std::string& hostKeyPath) {
         chmod(ecdsaKeyPath.c_str(), 0600);
     }
 
+    umask(oldUmask);
     return true;
 }
 
@@ -352,16 +393,19 @@ int main(int argc, char* argv[]) {
     std::vector<std::pair<std::string, std::string>> cliUsersHash;
     std::string sharedClusterToken;
     std::string adminApiToken;
+    std::string clusterTlsCertFile;
+    std::string clusterTlsKeyFile;
+    std::string clusterTlsCaFile;
     std::string usersFile = SecurityConfig().usersFile;
     std::string agentTokenFile = ClusterConfig().agentTokenFile;
     std::string pidFile = defaultPidFilePath();
     std::vector<ChildNodeInfo> cliChildNodes;
-    std::string defaultTargetUser = "root";
+    std::string defaultTargetUser;
     std::string defaultTargetPassword;
     std::string defaultTargetPrivateKey;
     std::string defaultTargetKeyPassword;
     std::string targetKnownHostsFile = SecurityConfig().targetKnownHostsFile;
-    bool targetHostKeyTrustOnFirstUse = SecurityConfig().targetHostKeyTrustOnFirstUse;
+    bool targetHostKeyTrustOnFirstUse = false;
     int reverseTunnelPortStart = 38000;
     int reverseTunnelPortEnd = 38199;
     int reverseTunnelRetries = 3;
@@ -374,13 +418,15 @@ int main(int argc, char* argv[]) {
     bool tmuxEnabled = false;
     std::string tmuxSessionPrefix = "sj";
 
-    enum LongOptionValue {
+    enum LongOptionValue : std::uint16_t {
         OPT_LISTEN_ADDRESS = 1000,
         OPT_CLUSTER_LISTEN_ADDRESS,
         OPT_USER,
         OPT_USER_HASH,
         OPT_SHARED_TOKEN,
+        OPT_SHARED_TOKEN_FILE,
         OPT_ADMIN_TOKEN,
+        OPT_ADMIN_TOKEN_FILE,
         OPT_HOST_KEY_PATH,
         OPT_CHILD_NODE,
         OPT_DEFAULT_TARGET_USER,
@@ -398,6 +444,9 @@ int main(int argc, char* argv[]) {
         OPT_MAX_CONNECTIONS_PER_MINUTE,
         OPT_USERS_FILE,
         OPT_AGENT_TOKEN_FILE,
+        OPT_CLUSTER_TLS_CERT,
+        OPT_CLUSTER_TLS_KEY,
+        OPT_CLUSTER_TLS_CA,
         OPT_PID_FILE,
         OPT_TMUX_ENABLED,
         OPT_TMUX_SESSION_PREFIX
@@ -412,10 +461,15 @@ int main(int argc, char* argv[]) {
         {"user", required_argument, nullptr, OPT_USER},
         {"user-hash", required_argument, nullptr, OPT_USER_HASH},
         {"token", required_argument, nullptr, OPT_SHARED_TOKEN},
+        {"token-file", required_argument, nullptr, OPT_SHARED_TOKEN_FILE},
         {"admin-token", required_argument, nullptr, OPT_ADMIN_TOKEN},
+        {"admin-token-file", required_argument, nullptr, OPT_ADMIN_TOKEN_FILE},
         {"host-key-path", required_argument, nullptr, OPT_HOST_KEY_PATH},
         {"users-file", required_argument, nullptr, OPT_USERS_FILE},
         {"agent-token-file", required_argument, nullptr, OPT_AGENT_TOKEN_FILE},
+        {"cluster-tls-cert", required_argument, nullptr, OPT_CLUSTER_TLS_CERT},
+        {"cluster-tls-key", required_argument, nullptr, OPT_CLUSTER_TLS_KEY},
+        {"cluster-tls-ca", required_argument, nullptr, OPT_CLUSTER_TLS_CA},
         {"child-node", required_argument, nullptr, OPT_CHILD_NODE},
         {"default-target-user", required_argument, nullptr, OPT_DEFAULT_TARGET_USER},
         {"default-target-password", required_argument, nullptr, OPT_DEFAULT_TARGET_PASSWORD},
@@ -446,14 +500,14 @@ int main(int argc, char* argv[]) {
             case 'p':
                 sshPort = safeStringToInt(optarg, DEFAULT_SSH_PORT);
                 if (sshPort <= 0 || sshPort > 65535) {
-                    std::cerr << "Invalid SSH port: " << optarg << std::endl;
+                    std::cerr << "Invalid SSH port: " << optarg << '\n';
                     return 1;
                 }
                 break;
             case 'a':
                 agentPort = safeStringToInt(optarg, DEFAULT_CLUSTER_PORT);
                 if (agentPort <= 0 || agentPort > 65535) {
-                    std::cerr << "Invalid agent port: " << optarg << std::endl;
+                    std::cerr << "Invalid agent port: " << optarg << '\n';
                     return 1;
                 }
                 break;
@@ -467,7 +521,7 @@ int main(int argc, char* argv[]) {
                 std::string username;
                 std::string password;
                 if (!splitSpec(optarg, ':', username, password)) {
-                    std::cerr << "Invalid --user format, expected name:password, got: " << optarg << std::endl;
+                    std::cerr << "Invalid --user format, expected name:password, got: " << optarg << '\n';
                     return 1;
                 }
                 cliUsers.emplace_back(username, password);
@@ -477,7 +531,7 @@ int main(int argc, char* argv[]) {
                 std::string username;
                 std::string hashValue;
                 if (!splitSpec(optarg, ':', username, hashValue)) {
-                    std::cerr << "Invalid --user-hash format, expected name:hash, got: " << optarg << std::endl;
+                    std::cerr << "Invalid --user-hash format, expected name:hash, got: " << optarg << '\n';
                     return 1;
                 }
                 cliUsersHash.emplace_back(username, hashValue);
@@ -486,9 +540,25 @@ int main(int argc, char* argv[]) {
             case OPT_SHARED_TOKEN:
                 sharedClusterToken = trimString(optarg);
                 break;
+            case OPT_SHARED_TOKEN_FILE: {
+                std::string token = readTokenFromFile(trimString(optarg));
+                if (token.empty()) {
+                    return 1;
+                }
+                sharedClusterToken = token;
+                break;
+            }
             case OPT_ADMIN_TOKEN:
                 adminApiToken = trimString(optarg);
                 break;
+            case OPT_ADMIN_TOKEN_FILE: {
+                std::string token = readTokenFromFile(trimString(optarg));
+                if (token.empty()) {
+                    return 1;
+                }
+                adminApiToken = token;
+                break;
+            }
             case OPT_HOST_KEY_PATH:
                 hostKeyPath = trimString(optarg);
                 break;
@@ -498,12 +568,21 @@ int main(int argc, char* argv[]) {
             case OPT_AGENT_TOKEN_FILE:
                 agentTokenFile = trimString(optarg);
                 break;
+            case OPT_CLUSTER_TLS_CERT:
+                clusterTlsCertFile = trimString(optarg);
+                break;
+            case OPT_CLUSTER_TLS_KEY:
+                clusterTlsKeyFile = trimString(optarg);
+                break;
+            case OPT_CLUSTER_TLS_CA:
+                clusterTlsCaFile = trimString(optarg);
+                break;
             case OPT_CHILD_NODE: {
                 ChildNodeInfo node;
                 if (!parseChildNodeSpec(optarg, node)) {
                     std::cerr << "Invalid --child-node format, expected id:addr[:ssh[:cluster[:name]]] "
                               << "(IPv6 use [addr]), got: "
-                              << optarg << std::endl;
+                              << optarg << '\n';
                     return 1;
                 }
                 cliChildNodes.push_back(node);
@@ -532,7 +611,7 @@ int main(int argc, char* argv[]) {
                     targetHostKeyTrustOnFirstUse = false;
                 } else {
                     std::cerr << "Invalid --target-host-key-trust-on-first-use value: "
-                              << optarg << std::endl;
+                              << optarg << '\n';
                     return 1;
                 }
                 break;
@@ -568,7 +647,7 @@ int main(int argc, char* argv[]) {
                 } else if (value == "false" || value == "0" || value == "no" || value == "off") {
                     tmuxEnabled = false;
                 } else {
-                    std::cerr << "Invalid --tmux-enabled value: " << optarg << std::endl;
+                    std::cerr << "Invalid --tmux-enabled value: " << optarg << '\n';
                     return 1;
                 }
                 break;
@@ -576,7 +655,7 @@ int main(int argc, char* argv[]) {
             case OPT_TMUX_SESSION_PREFIX:
                 tmuxSessionPrefix = trimString(optarg);
                 if (tmuxSessionPrefix.empty()) {
-                    std::cerr << "Invalid --tmux-session-prefix value" << std::endl;
+                    std::cerr << "Invalid --tmux-session-prefix value" << '\n';
                     return 1;
                 }
                 break;
@@ -602,37 +681,55 @@ int main(int argc, char* argv[]) {
         reverseTunnelPortEnd <= 0 || reverseTunnelPortEnd > 65535 ||
         reverseTunnelPortStart > reverseTunnelPortEnd) {
         std::cerr << "Invalid reverse tunnel port range: "
-                  << reverseTunnelPortStart << "-" << reverseTunnelPortEnd << std::endl;
+                  << reverseTunnelPortStart << "-" << reverseTunnelPortEnd << '\n';
         return 1;
     }
     if (reverseTunnelRetries <= 0 || reverseTunnelRetries > 20) {
-        std::cerr << "Invalid reverse tunnel retries: " << reverseTunnelRetries << std::endl;
+        std::cerr << "Invalid reverse tunnel retries: " << reverseTunnelRetries << '\n';
         return 1;
     }
     if (reverseTunnelAcceptTimeoutMs <= 0 || reverseTunnelAcceptTimeoutMs > 120000) {
-        std::cerr << "Invalid reverse tunnel accept timeout: " << reverseTunnelAcceptTimeoutMs << std::endl;
+        std::cerr << "Invalid reverse tunnel accept timeout: " << reverseTunnelAcceptTimeoutMs << '\n';
         return 1;
     }
     if (forwardTaskThreads <= 0 || forwardTaskThreads > 256) {
-        std::cerr << "Invalid forward task thread count: " << forwardTaskThreads << std::endl;
+        std::cerr << "Invalid forward task thread count: " << forwardTaskThreads << '\n';
         return 1;
     }
     if (bridgeIdleTimeoutSeconds <= 0 || bridgeIdleTimeoutSeconds > 86400) {
-        std::cerr << "Invalid bridge idle timeout: " << bridgeIdleTimeoutSeconds << std::endl;
+        std::cerr << "Invalid bridge idle timeout: " << bridgeIdleTimeoutSeconds << '\n';
         return 1;
     }
     if (maxConnectionsPerMinute < 0 || maxConnectionsPerMinute > 100000) {
-        std::cerr << "Invalid max connections per minute: " << maxConnectionsPerMinute << std::endl;
+        std::cerr << "Invalid max connections per minute: " << maxConnectionsPerMinute << '\n';
         return 1;
     }
     if (targetKnownHostsFile.empty()) {
-        std::cerr << "Invalid target known_hosts file path" << std::endl;
+        std::cerr << "Invalid target known_hosts file path" << '\n';
         return 1;
+    }
+    if (defaultTargetUser.empty()) {
+        std::cerr << "--default-target-user is required" << '\n';
+        return 1;
+    }
+
+    // 环境变量兜底读取 token（避免命令行泄露）
+    if (sharedClusterToken.empty()) {
+        const char* envToken = std::getenv("SSH_JUMP_CLUSTER_TOKEN");
+        if (envToken != nullptr && envToken[0] != '\0') {
+            sharedClusterToken = trimString(envToken);
+        }
+    }
+    if (adminApiToken.empty()) {
+        const char* envAdminToken = std::getenv("SSH_JUMP_ADMIN_TOKEN");
+        if (envAdminToken != nullptr && envAdminToken[0] != '\0') {
+            adminApiToken = trimString(envAdminToken);
+        }
     }
 
     if (!ensurePersistentHostKeys(hostKeyPath)) {
         std::cerr << "Failed to prepare persistent host key: "
-                  << hostKeyPath << std::endl;
+                  << hostKeyPath << '\n';
         return 1;
     }
     
@@ -643,7 +740,7 @@ int main(int argc, char* argv[]) {
     
     // 打印版本信息
     printVersion();
-    std::cout << std::endl;
+    std::cout << '\n';
 
 #ifdef SSHJUMP_USE_FOLLY
     LOG_INFO("Performance optimization: Folly enabled");
@@ -668,6 +765,10 @@ int main(int argc, char* argv[]) {
         config.cluster.listenAddress = clusterListenAddr;
         config.cluster.port = agentPort;
         config.cluster.agentTokenFile = agentTokenFile;
+        config.cluster.tlsEnabled = !clusterTlsCertFile.empty() && !clusterTlsKeyFile.empty();
+        config.cluster.tlsCertFile = clusterTlsCertFile;
+        config.cluster.tlsKeyFile = clusterTlsKeyFile;
+        config.cluster.tlsCaFile = clusterTlsCaFile;
         config.cluster.reverseTunnelPortStart = reverseTunnelPortStart;
         config.cluster.reverseTunnelPortEnd = reverseTunnelPortEnd;
         config.cluster.reverseTunnelRetries = reverseTunnelRetries;
@@ -780,6 +881,17 @@ int main(int argc, char* argv[]) {
         removePidFile(pidFile);
         ssh_finalize();
         return 1;
+    }
+
+    if (clusterConfig.tlsEnabled) {
+        if (!clusterManager->setTlsOptions(clusterConfig.tlsCertFile,
+                                           clusterConfig.tlsKeyFile,
+                                           clusterConfig.tlsCaFile)) {
+            LOG_FATAL("Failed to configure cluster TLS");
+            removePidFile(pidFile);
+            ssh_finalize();
+            return 1;
+        }
     }
 
     clusterManager->setReverseTunnelOptions(

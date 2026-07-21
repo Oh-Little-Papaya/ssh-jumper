@@ -6,7 +6,9 @@ Checks: >
   readability-*,
   -readability-magic-numbers,
   -readability-function-cognitive-complexity,
-  -readability-identifier-length
+  -readability-identifier-length,
+  -bugprone-easily-swappable-parameters,
+  -performance-inefficient-string-concatenation
 WarningsAsErrors: ''
 HeaderFilterRegex: '^(src|include)/'
 FormatStyle: file

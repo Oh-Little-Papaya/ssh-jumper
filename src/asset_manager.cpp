@@ -28,32 +28,31 @@ std::string AssetInfo::toJson() const {
     return j.dump();
 }
 
-AssetInfo AssetInfo::fromJson(const std::string& json) {
+AssetInfo AssetInfo::fromJson(const std::string& jsonStr) {
     AssetInfo info;
-    // 简化的 JSON 解析 - 提取字符串值
-    auto extractString = [&json](const std::string& key) -> std::string {
-        std::string searchKey = "\"" + key + "\":\"";
-        size_t pos = json.find(searchKey);
-        if (pos == std::string::npos) return "";
-        pos += searchKey.length();
-        size_t endPos = json.find("\"", pos);
-        if (endPos == std::string::npos) return "";
-        return json.substr(pos, endPos - pos);
-    };
-    
-    info.id = extractString("id");
-    info.hostname = extractString("hostname");
-    info.ipAddress = extractString("ipAddress");
-    info.osType = extractString("osType");
-    info.description = extractString("description");
-    
-    // 解析 isOnline
-    size_t onlinePos = json.find("\"isOnline\":");
-    if (onlinePos != std::string::npos) {
-        onlinePos += 11;  // length of "isOnline":
-        info.isOnline = (json.substr(onlinePos, 4) == "true");
+    try {
+        nlohmann::json j = nlohmann::json::parse(jsonStr);
+        if (j.contains("id") && j["id"].is_string()) {
+            info.id = j["id"];
+        }
+        if (j.contains("hostname") && j["hostname"].is_string()) {
+            info.hostname = j["hostname"];
+        }
+        if (j.contains("ipAddress") && j["ipAddress"].is_string()) {
+            info.ipAddress = j["ipAddress"];
+        }
+        if (j.contains("osType") && j["osType"].is_string()) {
+            info.osType = j["osType"];
+        }
+        if (j.contains("description") && j["description"].is_string()) {
+            info.description = j["description"];
+        }
+        if (j.contains("isOnline") && j["isOnline"].is_boolean()) {
+            info.isOnline = j["isOnline"];
+        }
+    } catch (const std::exception& e) {
+        LOG_ERROR("Failed to parse asset JSON: " + std::string(e.what()));
     }
-    
     return info;
 }
 

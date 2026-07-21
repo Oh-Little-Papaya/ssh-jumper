@@ -21,6 +21,7 @@ namespace sshjump {
 // 前向声明
 class SSHServer;
 class DataBridge;
+class SessionRecorder;
 
 // ============================================
 // SSH 客户端 - 跳板机作为客户端连接目标
@@ -75,7 +76,10 @@ public:
     // 获取会话
     ssh_session getSession() { return session_; }
     ssh_channel getChannel() { return channel_; }
-    
+
+    // 检查目标通道是否已 EOF（线程安全）
+    bool isChannelEof() const;
+
     // 检查是否已连接
     bool isConnected() const { return connected_; }
     
@@ -111,7 +115,8 @@ private:
 class DataBridge : public std::enable_shared_from_this<DataBridge> {
 public:
     DataBridge(std::shared_ptr<SSHConnection> userConn,
-               std::shared_ptr<SSHClient> targetClient);
+               std::shared_ptr<SSHClient> targetClient,
+               std::shared_ptr<SessionRecorder> recorder = nullptr);
     ~DataBridge();
     
     // 开始桥接
@@ -135,7 +140,10 @@ private:
     
     // 目标客户端 (PTY 从端)
     std::shared_ptr<SSHClient> targetClient_;
-    
+
+    // 会话录制器（可选）
+    std::shared_ptr<SessionRecorder> recorder_;
+
     // 运行标志
     std::atomic<bool> running_;
     

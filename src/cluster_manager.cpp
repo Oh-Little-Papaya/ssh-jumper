@@ -57,7 +57,14 @@ bool isWildcardAddress(const std::string& address) {
 }
 
 bool isLoopbackTargetHost(const std::string& host) {
-  return host == "127.0.0.1" || host == "::1" || host == "localhost";
+  if (host == "::1" || host == "localhost" || host == "localhost.localdomain") {
+    return true;
+  }
+  // 拒绝整个 127.0.0.0/8 回环段
+  if (host.size() >= 4 && host.substr(0, 4) == "127.") {
+    return true;
+  }
+  return false;
 }
 
 std::string generateRandomHexToken(size_t numBytes) {
@@ -73,14 +80,14 @@ std::string generateRandomHexToken(size_t numBytes) {
 }
 
 std::string sockaddrToIp(const struct sockaddr* addr) {
-  if (!addr) {
+  if (addr == nullptr) {
     return "";
   }
 
   char ipBuf[INET6_ADDRSTRLEN] = {0};
   if (addr->sa_family == AF_INET) {
     const auto* v4 = reinterpret_cast<const struct sockaddr_in*>(addr);
-    if (inet_ntop(AF_INET, &v4->sin_addr, ipBuf, sizeof(ipBuf))) {
+    if (inet_ntop(AF_INET, &v4->sin_addr, ipBuf, sizeof(ipBuf)) != nullptr) {
       return ipBuf;
     }
     return "";
@@ -88,7 +95,7 @@ std::string sockaddrToIp(const struct sockaddr* addr) {
 
   if (addr->sa_family == AF_INET6) {
     const auto* v6 = reinterpret_cast<const struct sockaddr_in6*>(addr);
-    if (inet_ntop(AF_INET6, &v6->sin6_addr, ipBuf, sizeof(ipBuf))) {
+    if (inet_ntop(AF_INET6, &v6->sin6_addr, ipBuf, sizeof(ipBuf)) != nullptr) {
       return ipBuf;
     }
   }
@@ -131,7 +138,7 @@ std::string getSocketPeerIp(int fd) {
 
 int createTcpListener(const std::string& bindHost, int bindPort,
                       int* actualPort) {
-  if (actualPort) {
+  if (actualPort != nullptr) {
     *actualPort = 0;
   }
 
@@ -149,7 +156,7 @@ int createTcpListener(const std::string& bindHost, int bindPort,
   const std::string service = std::to_string(bindPort);
   const char* node = bindHost.empty() ? nullptr : bindHost.c_str();
   const int gaiRet = getaddrinfo(node, service.c_str(), &hints, &result);
-  if (gaiRet != 0 || !result) {
+  if (gaiRet != 0 || result == nullptr) {
     LOG_WARN("Failed to resolve listener address " +
              (bindHost.empty() ? std::string("*") : bindHost) + ":" + service +
              " - " + std::string(gai_strerror(gaiRet)));
@@ -189,19 +196,19 @@ int createTcpListener(const std::string& bindHost, int bindPort,
       if (boundAddr.ss_family == AF_INET) {
         const auto* v4 =
             reinterpret_cast<const struct sockaddr_in*>(&boundAddr);
-        if (actualPort) {
+        if (actualPort != nullptr) {
           *actualPort = ntohs(v4->sin_port);
         }
       } else if (boundAddr.ss_family == AF_INET6) {
         const auto* v6 =
             reinterpret_cast<const struct sockaddr_in6*>(&boundAddr);
-        if (actualPort) {
+        if (actualPort != nullptr) {
           *actualPort = ntohs(v6->sin6_port);
         }
       }
     }
 
-    if (actualPort && *actualPort == 0) {
+    if (actualPort != nullptr && *actualPort == 0) {
       *actualPort = bindPort;
     }
     break;
@@ -213,7 +220,7 @@ int createTcpListener(const std::string& bindHost, int bindPort,
 
 bool sendAllWithTimeout(int fd, const uint8_t* data, size_t len,
                         int timeoutMs) {
-  if (fd < 0 || !data) {
+  if (fd < 0 || data == nullptr) {
     return false;
   }
 
@@ -256,7 +263,7 @@ bool sendAllWithTimeout(int fd, const uint8_t* data, size_t len,
 }
 
 bool readExactWithTimeout(int fd, void* buffer, size_t len, int timeoutMs) {
-  if (fd < 0 || !buffer) {
+  if (fd < 0 || buffer == nullptr) {
     return false;
   }
 
@@ -451,7 +458,7 @@ int connectTcpWithTimeout(const std::string& host, int port, int timeoutMs) {
   const std::string service = std::to_string(port);
   const int gaiRet =
       getaddrinfo(host.c_str(), service.c_str(), &hints, &result);
-  if (gaiRet != 0 || !result) {
+  if (gaiRet != 0 || result == nullptr) {
     LOG_ERROR("Failed to resolve address " + host + ":" + service + " - " +
               std::string(gai_strerror(gaiRet)));
     return -1;
@@ -547,16 +554,16 @@ void bridgeSocketPair(int leftFd, int rightFd) {
       continue;
     }
 
-    if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+    if ((pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
       break;
     }
-    if (pfds[1].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+    if ((pfds[1].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
       break;
     }
 
     bool dataFlowed = false;
 
-    if (pfds[0].revents & POLLIN) {
+    if ((pfds[0].revents & POLLIN) != 0) {
       const ssize_t n = recv(leftFd, buffer, sizeof(buffer), 0);
       if (n <= 0 ||
           !sendAllWithTimeout(rightFd, reinterpret_cast<const uint8_t*>(buffer),
@@ -566,7 +573,7 @@ void bridgeSocketPair(int leftFd, int rightFd) {
       dataFlowed = true;
     }
 
-    if (pfds[1].revents & POLLIN) {
+    if ((pfds[1].revents & POLLIN) != 0) {
       const ssize_t n = recv(rightFd, buffer, sizeof(buffer), 0);
       if (n <= 0 ||
           !sendAllWithTimeout(leftFd, reinterpret_cast<const uint8_t*>(buffer),
@@ -679,38 +686,86 @@ AgentMessage AgentMessage::create(AgentMessageType type,
 // AgentConnection 实现
 // ============================================
 
-AgentConnection::AgentConnection(int fd, ClusterManager* manager)
-    : fd_(fd), manager_(manager) {}
+AgentConnection::AgentConnection(int fd, ClusterManager* manager,
+                                 std::unique_ptr<TlsTransport> tls)
+    : fd_(fd)
+    , tls_(std::move(tls))
+    , manager_(manager) {}
 
 AgentConnection::~AgentConnection() { close(); }
 
-bool AgentConnection::initialize() {
+bool AgentConnection::initialize() const {
   setNonBlocking(fd_);
   return true;
 }
 
 int AgentConnection::onRead() {
-  char buffer[DEFAULT_BUFFER_SIZE];
-  while (true) {
-    ssize_t n = recv(fd_, buffer, sizeof(buffer), 0);
-    if (n > 0) {
-      readBuffer_.append(buffer, static_cast<size_t>(n));
-      continue;
-    }
+  bool retryWrite = false;
 
-    if (n == 0) {
+  // 读取数据阶段加锁，防止 close() 并发关闭 fd/tls_；
+  // 解析/处理阶段释放锁，避免 sendResponse 等重入导致死锁。
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (fd_ < 0) {
       return -1;
     }
 
-    if (errno == EINTR) {
-      continue;
-    }
+    if (tls_) {
+      // TLS 模式下，如果上次写操作因需要读事件而挂起，则在本回调中重试。
+      if (writeNeedsRetry_) {
+        writeNeedsRetry_ = false;
+        retryWrite = true;
+      }
 
-    if (errno == EAGAIN || errno == EWOULDBLOCK) {
-      break;
-    }
+      char buffer[DEFAULT_BUFFER_SIZE];
+      while (true) {
+        TlsTransport::IoResult result;
+        int n = tls_->read(buffer, sizeof(buffer), result);
+        if (n > 0) {
+          readBuffer_.append(buffer, static_cast<size_t>(n));
+          continue;
+        }
 
-    return -1;
+        if (result == TlsTransport::IoResult::Closed) {
+          return -1;
+        }
+        if (result == TlsTransport::IoResult::WantRead) {
+          break;
+        }
+        if (result == TlsTransport::IoResult::WantWrite) {
+          // SSL 需要写，注册写事件
+          if (manager_ != nullptr) {
+            manager_->setConnectionWriteInterest(fd_, true);
+          }
+          break;
+        }
+
+        return -1;
+      }
+    } else {
+      char buffer[DEFAULT_BUFFER_SIZE];
+      while (true) {
+        ssize_t n = recv(fd_, buffer, sizeof(buffer), 0);
+        if (n > 0) {
+          readBuffer_.append(buffer, static_cast<size_t>(n));
+          continue;
+        }
+
+        if (n == 0) {
+          return -1;
+        }
+
+        if (errno == EINTR) {
+          continue;
+        }
+
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+          break;
+        }
+
+        return -1;
+      }
+    }
   }
 
   // 尝试解析消息（ET 模式下必须持续解析直到数据不足）
@@ -732,7 +787,7 @@ int AgentConnection::onRead() {
       return -1;
     }
 
-    const size_t frameSize = 9u + static_cast<size_t>(payloadLen);
+    const size_t frameSize = 9U + static_cast<size_t>(payloadLen);
     if (readBuffer_.readableBytes() < frameSize) {
       break;
     }
@@ -748,6 +803,10 @@ int AgentConnection::onRead() {
     readBuffer_.retrieve(frameSize);
   }
 
+  if (retryWrite) {
+    return onWrite();
+  }
+
   return 0;
 }
 
@@ -758,24 +817,54 @@ int AgentConnection::onWrite() {
   {
     std::lock_guard<std::mutex> lock(mutex_);
 
-    while (writeBuffer_.readableBytes() > 0) {
-      ssize_t n = send(fd_, writeBuffer_.readableData(),
-                       writeBuffer_.readableBytes(), MSG_NOSIGNAL);
-      if (n > 0) {
-        writeBuffer_.retrieve(static_cast<size_t>(n));
-        continue;
-      }
-
-      if (n < 0 && errno == EINTR) {
-        continue;
-      }
-
-      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-        needEnableWrite = true;
-        break;
-      }
-
+    if (fd_ < 0) {
       return -1;
+    }
+
+    if (tls_) {
+      while (writeBuffer_.readableBytes() > 0) {
+        TlsTransport::IoResult result;
+        int n = tls_->write(writeBuffer_.readableData(),
+                            static_cast<int>(writeBuffer_.readableBytes()),
+                            result);
+        if (n > 0) {
+          writeBuffer_.retrieve(static_cast<size_t>(n));
+          continue;
+        }
+
+        if (result == TlsTransport::IoResult::WantWrite) {
+          needEnableWrite = true;
+          break;
+        }
+        if (result == TlsTransport::IoResult::WantRead) {
+          // SSL 写需要读事件，保持写兴趣并在读事件到达时重试
+          writeNeedsRetry_ = true;
+          needEnableWrite = true;
+          break;
+        }
+
+        return -1;
+      }
+    } else {
+      while (writeBuffer_.readableBytes() > 0) {
+        ssize_t n = send(fd_, writeBuffer_.readableData(),
+                         writeBuffer_.readableBytes(), MSG_NOSIGNAL);
+        if (n > 0) {
+          writeBuffer_.retrieve(static_cast<size_t>(n));
+          continue;
+        }
+
+        if (n < 0 && errno == EINTR) {
+          continue;
+        }
+
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+          needEnableWrite = true;
+          break;
+        }
+
+        return -1;
+      }
     }
 
     if (writeEventEnabled_ != needEnableWrite) {
@@ -784,7 +873,7 @@ int AgentConnection::onWrite() {
     }
   }
 
-  if (needModifyEvents && manager_) {
+  if (needModifyEvents && manager_ != nullptr) {
     manager_->setConnectionWriteInterest(fd_, needEnableWrite);
   }
 
@@ -843,7 +932,7 @@ void AgentConnection::handleRegister(const std::string& payload) {
 
     std::string decrypted;
     std::string tokenUsed;
-    if (!manager_ ||
+    if (manager_ == nullptr ||
         !manager_->decryptAgentPayload(
             agentIdHint, trimString(secure.value("salt", "")),
             trimString(secure.value("iv", "")),
@@ -899,7 +988,7 @@ void AgentConnection::handleRegister(const std::string& payload) {
   }
 
   const std::string nonce = trimString(registerJson.value("nonce", ""));
-  if (!manager_ ||
+  if (manager_ == nullptr ||
       !manager_->validateAndRememberRegisterNonce(info.agentId, nonce,
                                                   kSecureNonceTtlSeconds)) {
     LOG_WARN("Invalid register payload: replay detected for agent " +
@@ -940,7 +1029,7 @@ void AgentConnection::handleRegister(const std::string& payload) {
 }
 
 void AgentConnection::handleHeartbeat(const std::string& /*payload*/) {
-  if (agentId_.empty() || !manager_ || !manager_->getAgent(agentId_)) {
+  if (agentId_.empty() || manager_ == nullptr || !manager_->getAgent(agentId_)) {
     sendResponse(false, "Not registered");
     return;
   }
@@ -957,7 +1046,7 @@ void AgentConnection::handleHeartbeat(const std::string& /*payload*/) {
 
 void AgentConnection::handleUnregister(const std::string& /*payload*/) {
   std::string responseToken;
-  if (!agentId_.empty() && manager_) {
+  if (!agentId_.empty() && manager_ != nullptr) {
     auto agent = manager_->getAgent(agentId_);
     if (agent) {
       responseToken = agent->authToken;
@@ -998,7 +1087,7 @@ void AgentConnection::handleCommand(const std::string& payload) {
     }
 
     std::string decrypted;
-    if (!manager_ || !manager_->decryptAdminPayload(
+    if (manager_ == nullptr || !manager_->decryptAdminPayload(
                          trimString(secure.value("salt", "")),
                          trimString(secure.value("iv", "")),
                          trimString(secure.value("ciphertext", "")),
@@ -1034,10 +1123,13 @@ void AgentConnection::handleCommand(const std::string& payload) {
     sendResponse(false, "Missing nonce");
     return;
   }
-  if (!manager_ || !manager_->validateAndRememberAdminNonce(nonce, 600)) {
+  if (manager_ == nullptr || !manager_->validateAndRememberAdminNonce(nonce, 600)) {
     sendResponse(false, "Replay detected");
     return;
   }
+
+  // 管理命令的响应也使用 admin token 加密返回
+  responseToken_ = manager_->getAdminToken();
 
   const std::string op = trimString(req.value("op", ""));
   if (op.empty()) {
@@ -1053,7 +1145,7 @@ void AgentConnection::handleCommand(const std::string& payload) {
     item["hasToken"] = !cfg.token.empty();
     item["online"] = false;
 
-    if (manager_) {
+    if (manager_ != nullptr) {
       auto agent = manager_->getAgent(cfg.agentId);
       if (agent) {
         item["online"] = agent->isOnline;
@@ -1118,17 +1210,14 @@ void AgentConnection::handleCommand(const std::string& payload) {
 
     if (op == "create_user") {
       const std::string password = req.value("password", "");
-      const std::string passwordHash =
-          trimString(req.value("passwordHash", ""));
-      if (password.empty() && passwordHash.empty()) {
-        sendResponse(false, "Missing password or passwordHash");
+      if (password.empty()) {
+        sendResponse(false, "Missing password");
         return;
       }
 
       UserAuthInfo user;
       user.username = username;
-      user.passwordHash =
-          passwordHash.empty() ? security::hashPasswordPbkdf2(password) : passwordHash;
+      user.passwordHash = security::hashPasswordPbkdf2(password);
       user.publicKey = trimString(req.value("publicKey", ""));
       user.mustChangePassword = req.value("mustChangePassword", false);
       user.enabled = req.value("enabled", true);
@@ -1165,14 +1254,6 @@ void AgentConnection::handleCommand(const std::string& payload) {
               if (user.passwordHash.empty()) {
                 return false;
               }
-            }
-            if (req.contains("passwordHash")) {
-              const std::string passwordHashValue =
-                  trimString(req.value("passwordHash", ""));
-              if (passwordHashValue.empty()) {
-                return false;
-              }
-              user.passwordHash = passwordHashValue;
             }
             if (req.contains("publicKey")) {
               user.publicKey = trimString(req.value("publicKey", ""));
@@ -1304,6 +1385,11 @@ void AgentConnection::handleCommand(const std::string& payload) {
 }
 
 void AgentConnection::sendResponse(bool success, const std::string& message) {
+  if (!responseToken_.empty()) {
+    sendSecureResponse(success, message, responseToken_);
+    return;
+  }
+
   std::string payload = success ? "OK:" + message : "ERR:" + message;
   AgentMessage msg = AgentMessage::create(AgentMessageType::RESPONSE, payload);
   auto data = msg.serialize();
@@ -1320,7 +1406,7 @@ void AgentConnection::sendResponse(bool success, const std::string& message) {
     }
   }
 
-  if (needModifyEvents && manager_) {
+  if (needModifyEvents && manager_ != nullptr) {
     manager_->setConnectionWriteInterest(fd_, needEnableWrite);
   }
 
@@ -1358,7 +1444,7 @@ void AgentConnection::sendSecureResponse(bool success,
     }
   }
 
-  if (needModifyEvents && manager_) {
+  if (needModifyEvents && manager_ != nullptr) {
     manager_->setConnectionWriteInterest(fd_, needEnableWrite);
   }
 
@@ -1369,6 +1455,7 @@ void AgentConnection::sendSecureResponse(bool success,
 void AgentConnection::close() {
   int fdToClose = -1;
   std::string agentToUnregister;
+  std::unique_ptr<TlsTransport> tlsToClose;
   {
     std::lock_guard<std::mutex> lock(mutex_);
 
@@ -1378,15 +1465,23 @@ void AgentConnection::close() {
     fdToClose = fd_;
     fd_ = -1;
 
+    tlsToClose = std::move(tls_);
+
     agentToUnregister = agentId_;
     agentId_.clear();
     writeEventEnabled_ = false;
+    writeNeedsRetry_ = false;
   }
 
-  if (!agentToUnregister.empty() && manager_) {
+  // 在释放 fd 前先关闭 TLS 层
+  if (tlsToClose) {
+    tlsToClose->shutdown();
+  }
+
+  if (!agentToUnregister.empty() && manager_ != nullptr) {
     manager_->unregisterAgentByConnection(agentToUnregister, fdToClose);
   }
-  if (manager_) {
+  if (manager_ != nullptr) {
     manager_->removeConnectionByFd(fdToClose);
   }
   closeSocket(fdToClose);
@@ -1394,7 +1489,29 @@ void AgentConnection::close() {
 
 bool AgentConnection::sendMessage(const AgentMessage& msg) {
   auto data = msg.serialize();
-  std::lock_guard<std::mutex> lock(mutex_);
+
+  std::unique_lock<std::mutex> lock(mutex_);
+  if (fd_ < 0) {
+    return false;
+  }
+
+  if (tls_) {
+    // TLS 模式下异步入队，由事件循环线程执行 SSL_write，
+    // 避免在转发任务线程中阻塞并与事件循环竞争 SSL 对象。
+    writeBuffer_.append(reinterpret_cast<const char*>(data.data()),
+                        data.size());
+    if (!writeEventEnabled_) {
+      writeEventEnabled_ = true;
+      if (manager_ != nullptr) {
+        manager_->setConnectionWriteInterest(fd_, true);
+      }
+    }
+    // 立即尝试写入，降低延迟（不阻塞）
+    lock.unlock();
+    onWrite();
+    return true;
+  }
+
   return sendAllWithTimeout(fd_, data.data(), data.size(), kSendTimeoutMs);
 }
 
@@ -1417,11 +1534,39 @@ ClusterManager::ClusterManager()
 
 ClusterManager::~ClusterManager() { stop(); }
 
+bool ClusterManager::setTlsOptions(const std::string& certFile,
+                                   const std::string& keyFile,
+                                   const std::string& caFile) {
+  const bool certProvided = !certFile.empty();
+  const bool keyProvided = !keyFile.empty();
+
+  if (!certProvided && !keyProvided) {
+    tlsCtx_.reset();
+    return true;
+  }
+
+  if (certProvided != keyProvided) {
+    LOG_ERROR("Cluster TLS requires both --cluster-tls-cert and --cluster-tls-key");
+    return false;
+  }
+
+  auto ctx = createServerTlsContext(certFile, keyFile, caFile);
+  if (!ctx) {
+    LOG_ERROR("Failed to initialize cluster TLS context");
+    return false;
+  }
+
+  tlsCtx_ = std::move(ctx);
+  LOG_INFO("Cluster TLS enabled (cert=" + certFile + ", key=" + keyFile +
+           (caFile.empty() ? ", mTLS=off)" : ", mTLS=on, ca=" + caFile + ")"));
+  return true;
+}
+
 bool ClusterManager::initialize(const std::string& listenAddr, int port,
                                 std::shared_ptr<IEventLoop> eventLoop) {
   listenAddr_ = listenAddr;
   port_ = port;
-  eventLoop_ = eventLoop;
+  eventLoop_ = std::move(eventLoop);
 
   // 绑定地址
   struct sockaddr_in6 addr6;
@@ -1659,8 +1804,7 @@ bool ClusterManager::registerAgent(const AgentInfo& info, int controlFd) {
   }
 
   // 检查 IP 是否有效（不能是回环地址）
-  if (effectiveIp == "127.0.0.1" || effectiveIp == "127.0.1.1" ||
-      effectiveIp.empty()) {
+  if (effectiveIp.empty() || isLoopbackTargetHost(effectiveIp)) {
     LOG_ERROR("Invalid IP address for agent " + info.agentId + ": " +
               effectiveIp);
     LOG_ERROR("Please configure a valid IP in agent_tokens.conf");
@@ -1776,6 +1920,7 @@ std::vector<std::shared_ptr<AgentInfo>> ClusterManager::getAllAgents() {
   std::lock_guard<std::mutex> lock(mutex_);
 
   std::vector<std::shared_ptr<AgentInfo>> result;
+  result.reserve(agents_.size());
   for (const auto& pair : agents_) {
     result.push_back(pair.second);
   }
@@ -1864,7 +2009,7 @@ bool ClusterManager::decryptAgentPayload(const std::string& agentIdHint,
       return false;
     }
     plaintext = std::move(decrypted);
-    if (tokenUsed) {
+    if (tokenUsed != nullptr) {
       *tokenUsed = token;
     }
     return true;
@@ -2217,7 +2362,7 @@ int ClusterManager::establishForwardConnection(const std::string& agentId,
 
       struct pollfd pfd{listenFd, POLLIN, 0};
       const int pollRet = poll(&pfd, 1, reverseTunnelAcceptTimeoutMs_);
-      if (pollRet > 0 && (pfd.revents & POLLIN)) {
+      if (pollRet > 0 && (pfd.revents & POLLIN) != 0) {
         // 捕获对端地址，校验确实来自该 Agent 控制连接的对端 IP，
         // 防止攻击者抢连回调端口劫持隧道。
         struct sockaddr_storage tunnelPeer;
@@ -2267,7 +2412,6 @@ int ClusterManager::establishForwardConnection(const std::string& agentId,
 
           setTcpNoDelay(tunnelFd);
           closeSocket(listenFd);
-          reverseTunnelEstablished = true;
           LOG_INFO("Reverse tunnel established for agent " + agentId +
                    ", requestId=" + requestId +
                    ", attempt=" + std::to_string(attempt) +
@@ -2366,8 +2510,24 @@ void ClusterManager::acceptConnection() {
       break;
     }
 
+    std::unique_ptr<TlsTransport> tls;
+    if (tlsCtx_) {
+      tls = std::make_unique<TlsTransport>();
+      if (!tls->setupServer(tlsCtx_.get(), clientFd)) {
+        LOG_ERROR("Failed to setup TLS for incoming agent connection");
+        closeSocket(clientFd);
+        continue;
+      }
+      if (!tls->handshake(kDefaultTunnelAcceptTimeoutMs)) {
+        LOG_ERROR("TLS handshake failed for incoming agent connection");
+        tls->shutdown();
+        closeSocket(clientFd);
+        continue;
+      }
+    }
+
     // 创建 Agent 连接
-    auto conn = std::make_shared<AgentConnection>(clientFd, this);
+    auto conn = std::make_shared<AgentConnection>(clientFd, this, std::move(tls));
     conn->initialize();
 
     // 先注册到事件循环，再入 pendingConnections_ 映射。
@@ -2379,7 +2539,7 @@ void ClusterManager::acceptConnection() {
       eventLoop = eventLoop_;
     }
 
-    if (eventLoop) {
+    if (eventLoop != nullptr) {
       eventLoop->addHandler(
           clientFd, EventType::READ | EventType::ERROR | EventType::HUP, conn);
     }
@@ -2389,7 +2549,7 @@ void ClusterManager::acceptConnection() {
       // stop() 可能在此期间已清空映射并标记停止；若已停止则把刚注册的
       // 连接也清掉，保持一致性。
       if (!running_) {
-        if (eventLoop) {
+        if (eventLoop != nullptr) {
           eventLoop->removeHandler(clientFd);
         }
         // conn 在此处出作用域后释放，触发 AgentConnection::close()
@@ -2450,7 +2610,6 @@ bool ClusterManager::loadAgentTokens(const std::string& configPath) {
   }
 
   std::string line;
-  std::string currentSection;
   AgentTokenConfig currentConfig;
   bool inAgentSection = false;
 
@@ -2583,6 +2742,11 @@ void ClusterManager::setAdminToken(const std::string& token) {
   adminNonces_.clear();
 }
 
+std::string ClusterManager::getAdminToken() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return adminToken_;
+}
+
 bool ClusterManager::validateAndRememberAdminNonce(const std::string& nonce,
                                                    int ttlSeconds) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -2659,6 +2823,11 @@ ClusterAgentClient::ClusterAgentClient()
       running_(false) {}
 
 ClusterAgentClient::~ClusterAgentClient() { stop(); }
+
+void ClusterAgentClient::setTlsOptions(bool useTls, const std::string& caFile) {
+  useTls_ = useTls;
+  tlsCaFile_ = caFile;
+}
 
 bool ClusterAgentClient::initialize(const std::string& serverAddr,
                                     int serverPort, const std::string& agentId,
@@ -2910,13 +3079,13 @@ void ClusterAgentClient::workerLoop() {
       continue;
     }
 
-    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+    if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
       LOG_WARN("Control connection closed by server");
       disconnect();
       continue;
     }
 
-    if (pfd.revents & POLLIN) {
+    if ((pfd.revents & POLLIN) != 0) {
       AgentMessage msg;
       if (!receiveMessage(msg)) {
         LOG_WARN("Failed to receive control message, reconnecting");
@@ -3077,6 +3246,10 @@ bool ClusterAgentClient::connectToServer() {
     return true;
   }
 
+  if (tls_) {
+    tls_->shutdown();
+    tls_.reset();
+  }
   if (sockFd_ >= 0) {
     closeSocket(sockFd_);
   }
@@ -3089,21 +3262,76 @@ bool ClusterAgentClient::connectToServer() {
   }
 
   setTcpNoDelay(sockFd_);
+
+  if (useTls_) {
+    // TLS 使用非阻塞 fd，配合 poll 完成握手与后续读写
+    setNonBlocking(sockFd_);
+
+    auto ctx = createClientTlsContext(tlsCaFile_);
+    if (!ctx) {
+      LOG_ERROR("Failed to create TLS context for cluster connection");
+      closeSocket(sockFd_);
+      sockFd_ = -1;
+      return false;
+    }
+
+    tls_ = std::make_unique<TlsTransport>();
+    if (!tls_->setupClient(ctx.get(), sockFd_)) {
+      LOG_ERROR("Failed to setup TLS for cluster connection");
+      tls_.reset();
+      closeSocket(sockFd_);
+      sockFd_ = -1;
+      return false;
+    }
+
+    // 客户端 fd 为阻塞模式，使用阻塞握手
+    if (!tls_->handshake(kConnectTimeoutMs)) {
+      LOG_ERROR("TLS handshake with cluster server failed");
+      tls_->shutdown();
+      tls_.reset();
+      closeSocket(sockFd_);
+      sockFd_ = -1;
+      return false;
+    }
+
+    // 将上下文所有权转移给 TlsTransport 不再可行，因此保持 ctx 生命周期
+    // 由 tls_ 持有：这里通过把 ctx 保存到 tls_ 中实现。
+    // 为简化，setupClient 已使用 SSL_new，之后 SSL 对象不再依赖 ctx，
+    // 但 SSL_CTX 释放必须在 SSL 释放之前。因此 ctx 离开作用域会被释放，
+    // 而 SSL 对象独立。OpenSSL 中 SSL_new 会拷贝必要参数，后续不依赖 ctx。
+  }
+
   connected_ = true;
   LOG_INFO("Connected to server: " + serverAddr_ + ":" +
-           std::to_string(serverPort_));
+           std::to_string(serverPort_) +
+           (useTls_ ? " (TLS)" : " (plaintext)"));
   return true;
 }
 
 void ClusterAgentClient::disconnect() {
   std::lock_guard<std::recursive_mutex> lock(mutex_);
+  if (tls_) {
+    tls_->shutdown();
+    tls_.reset();
+  }
   closeSocket(sockFd_);
+  sockFd_ = -1;
   connected_ = false;
 }
 
 bool ClusterAgentClient::sendMessage(const AgentMessage& msg) {
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   auto data = msg.serialize();
+
+  if (tls_) {
+    if (!tls_->writeAll(data.data(), static_cast<int>(data.size()),
+                        kSendTimeoutMs)) {
+      LOG_ERROR("Failed to send TLS message");
+      connected_ = false;
+      return false;
+    }
+    return true;
+  }
 
   if (!sendAllWithTimeout(sockFd_, data.data(), data.size(), kSendTimeoutMs)) {
     LOG_ERROR("Failed to send message");
@@ -3121,37 +3349,43 @@ bool ClusterAgentClient::receiveMessage(AgentMessage& msg) {
 
   // 读取消息头部（9 字节: magic + type + length）
   uint8_t header[9];
-  ssize_t totalRead = 0;
 
-  // 设置读取超时（使用 poll）
-  struct pollfd pfd;
-  pfd.fd = sockFd_;
-  pfd.events = POLLIN;
-
-  // 读取头部
-  while (totalRead < 9) {
-    int ret = poll(&pfd, 1, 5000);  // 5 秒超时
-    if (ret <= 0) {
-      if (ret == 0) {
-        LOG_WARN("Timeout waiting for message header");
-      } else {
-        LOG_ERROR("Poll error: " + std::string(strerror(errno)));
-      }
-      return false;
-    }
-
-    ssize_t n = recv(sockFd_, header + totalRead, 9 - totalRead, 0);
-    if (n <= 0) {
-      if (n == 0) {
-        LOG_WARN("Connection closed by server");
-      } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
-        LOG_ERROR("Recv error: " + std::string(strerror(errno)));
-      }
+  if (tls_) {
+    if (!tls_->readAll(header, sizeof(header), 5000)) {
+      LOG_WARN("Failed to receive TLS message header");
       connected_ = false;
       return false;
     }
+  } else {
+    struct pollfd pfd;
+    pfd.fd = sockFd_;
+    pfd.events = POLLIN;
 
-    totalRead += n;
+    ssize_t totalRead = 0;
+    while (totalRead < 9) {
+      int ret = poll(&pfd, 1, 5000);
+      if (ret <= 0) {
+        if (ret == 0) {
+          LOG_WARN("Timeout waiting for message header");
+        } else {
+          LOG_ERROR("Poll error: " + std::string(strerror(errno)));
+        }
+        return false;
+      }
+
+      ssize_t n = recv(sockFd_, header + totalRead, 9 - totalRead, 0);
+      if (n <= 0) {
+        if (n == 0) {
+          LOG_WARN("Connection closed by server");
+        } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
+          LOG_ERROR("Recv error: " + std::string(strerror(errno)));
+        }
+        connected_ = false;
+        return false;
+      }
+
+      totalRead += n;
+    }
   }
 
   // 解析头部
@@ -3179,48 +3413,62 @@ bool ClusterAgentClient::receiveMessage(AgentMessage& msg) {
   // 读取 payload
   if (msg.length > 0) {
     msg.payload.resize(msg.length);
-    totalRead = 0;
 
-    while (totalRead < static_cast<ssize_t>(msg.length)) {
-      int ret = poll(&pfd, 1, 5000);  // 5 秒超时
-      if (ret <= 0) {
-        LOG_WARN("Timeout waiting for message payload");
-        return false;
-      }
-
-      ssize_t n =
-          recv(sockFd_, &msg.payload[totalRead], msg.length - totalRead, 0);
-      if (n <= 0) {
-        if (n == 0) {
-          LOG_WARN("Connection closed by server during payload read");
-        } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
-          LOG_ERROR("Recv error during payload: " +
-                    std::string(strerror(errno)));
-        }
+    if (tls_) {
+      if (!tls_->readAll(msg.payload.data(), static_cast<int>(msg.length),
+                         5000)) {
+        LOG_WARN("Failed to receive TLS message payload");
         connected_ = false;
         return false;
       }
+    } else {
+      struct pollfd pfd;
+      pfd.fd = sockFd_;
+      pfd.events = POLLIN;
 
-      totalRead += n;
+      ssize_t totalRead = 0;
+      while (totalRead < static_cast<ssize_t>(msg.length)) {
+        int ret = poll(&pfd, 1, 5000);
+        if (ret <= 0) {
+          LOG_WARN("Timeout waiting for message payload");
+          return false;
+        }
+
+        ssize_t n =
+            recv(sockFd_, &msg.payload[totalRead], msg.length - totalRead, 0);
+        if (n <= 0) {
+          if (n == 0) {
+            LOG_WARN("Connection closed by server during payload read");
+          } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
+            LOG_ERROR("Recv error during payload: " +
+                      std::string(strerror(errno)));
+          }
+          connected_ = false;
+          return false;
+        }
+
+        totalRead += n;
+      }
     }
   }
 
   return true;
 }
 
-std::string ClusterAgentClient::getLocalIpAddress() {
+std::string ClusterAgentClient::getLocalIpAddress() const {
   // 方法1: 尝试通过主机名获取（使用线程安全的 getaddrinfo）
   char hostname[256];
   if (gethostname(hostname, sizeof(hostname)) == 0) {
-    struct addrinfo hints, *result = nullptr;
+    struct addrinfo hints;
+    struct addrinfo* result = nullptr;
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
 
-    if (getaddrinfo(hostname, nullptr, &hints, &result) == 0 && result) {
+    if (getaddrinfo(hostname, nullptr, &hints, &result) == 0 && result != nullptr) {
       struct sockaddr_in* addr = (struct sockaddr_in*)result->ai_addr;
       char ipStr[INET_ADDRSTRLEN];
-      if (inet_ntop(AF_INET, &addr->sin_addr, ipStr, sizeof(ipStr))) {
+      if (inet_ntop(AF_INET, &addr->sin_addr, ipStr, sizeof(ipStr)) != nullptr) {
         freeaddrinfo(result);
         if (std::string(ipStr) != "127.0.0.1") {
           return ipStr;
@@ -3237,7 +3485,7 @@ std::string ClusterAgentClient::getLocalIpAddress() {
     socklen_t addrLen = sizeof(localAddr);
     if (getsockname(sockFd_, (struct sockaddr*)&localAddr, &addrLen) == 0) {
       char ipStr[INET_ADDRSTRLEN];
-      if (inet_ntop(AF_INET, &localAddr.sin_addr, ipStr, sizeof(ipStr))) {
+      if (inet_ntop(AF_INET, &localAddr.sin_addr, ipStr, sizeof(ipStr)) != nullptr) {
         if (std::string(ipStr) != "127.0.0.1") {
           return ipStr;
         }
@@ -3245,30 +3493,7 @@ std::string ClusterAgentClient::getLocalIpAddress() {
     }
   }
 
-  // 方法3: 尝试连接一个外部地址，获取使用的本地地址
-  int testSock = socket(AF_INET, SOCK_DGRAM, 0);
-  if (testSock >= 0) {
-    struct sockaddr_in remoteAddr;
-    memset(&remoteAddr, 0, sizeof(remoteAddr));
-    remoteAddr.sin_family = AF_INET;
-    remoteAddr.sin_port = htons(53);  // DNS port
-    inet_pton(AF_INET, "8.8.8.8", &remoteAddr.sin_addr);
-
-    if (connect(testSock, (struct sockaddr*)&remoteAddr, sizeof(remoteAddr)) ==
-        0) {
-      struct sockaddr_in localAddr;
-      socklen_t addrLen = sizeof(localAddr);
-      if (getsockname(testSock, (struct sockaddr*)&localAddr, &addrLen) == 0) {
-        char ipStr[INET_ADDRSTRLEN];
-        if (inet_ntop(AF_INET, &localAddr.sin_addr, ipStr, sizeof(ipStr))) {
-          close(testSock);
-          return ipStr;
-        }
-      }
-    }
-    close(testSock);
-  }
-
+  // 不再通过连接外网地址（如 8.8.8.8）探测本地 IP，避免在隔离网络中泄露信息。
   // 如果都失败，返回空字符串
   return "";
 }

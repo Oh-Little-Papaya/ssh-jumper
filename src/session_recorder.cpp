@@ -49,7 +49,7 @@ bool SessionRecorder::startRecording(const std::string& sessionPath,
 
   username_ = sanitizePathComponent(username);
   assetId_ = sanitizePathComponent(assetId);
-  hostname_ = hostname;
+  hostname_ = sanitizePathComponent(hostname);
   sessionId_ = generateUUID();
   startTime_ = std::chrono::steady_clock::now();
   startWallTime_ = std::chrono::system_clock::now();

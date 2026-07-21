@@ -8,6 +8,7 @@
 
 #include "common.h"
 #include "event_loop.h"
+#include "tls_transport.h"
 #include <tuple>
 
 namespace sshjump {
@@ -121,11 +122,12 @@ struct AgentMessage {
 // ============================================
 class AgentConnection : public EventHandler, public std::enable_shared_from_this<AgentConnection> {
 public:
-    AgentConnection(int fd, ClusterManager* manager);
+    AgentConnection(int fd, ClusterManager* manager,
+                    std::unique_ptr<TlsTransport> tls = nullptr);
     ~AgentConnection() override;
     
     // 初始化
-    bool initialize();
+    bool initialize() const;
     
     // EventHandler接口实现
     int onRead() override;
@@ -166,7 +168,13 @@ private:
     
     // socket fd
     int fd_;
-    
+
+    // TLS 传输层（nullptr 表示明文）
+    std::unique_ptr<TlsTransport> tls_;
+
+    // 写操作在需要读事件时触发重试
+    bool retryWriteOnRead_{false};
+
     // 所属管理器
     ClusterManager* manager_;
     
@@ -184,6 +192,12 @@ private:
 
     // 是否已为该连接启用 EPOLLOUT 订阅
     bool writeEventEnabled_{false};
+
+    // 是否还有未发送完的 TLS 数据等待重试
+    bool writeNeedsRetry_{false};
+
+    // 当前响应加密 token（admin 命令/注册成功后设置）
+    std::string responseToken_;
 };
 
 // ============================================
@@ -208,6 +222,11 @@ public:
                     std::shared_ptr<IEventLoop> eventLoop = nullptr);
     
     // 启动
+    // 配置 TLS 选项；证书/私钥非空时启用 TLS，CA 非空时启用 mTLS。
+    bool setTlsOptions(const std::string& certFile,
+                       const std::string& keyFile,
+                       const std::string& caFile = "");
+
     bool start();
     
     // 停止
@@ -298,6 +317,9 @@ public:
     // 设置管理 API token（admin 专用）
     void setAdminToken(const std::string& token);
 
+    // 获取管理 API token（用于加密响应）
+    std::string getAdminToken() const;
+
     // 校验并登记管理请求 nonce（防重放）
     bool validateAndRememberAdminNonce(const std::string& nonce,
                                        int ttlSeconds = 600);
@@ -330,7 +352,10 @@ private:
     
     // 监听socket
     int listenFd_;
-    
+
+    // TLS 上下文（启用 TLS 时非空）
+    std::unique_ptr<SSL_CTX, SslCtxDeleter> tlsCtx_;
+
     // 监听地址和端口
     std::string listenAddr_;
     int port_;
@@ -427,7 +452,10 @@ public:
     
     // 检查是否已连接
     bool isConnected() const { return connected_; }
-    
+
+    // 启用 TLS 传输层（控制通道）
+    void setTlsOptions(bool useTls, const std::string& caFile = "");
+
 private:
     // 工作线程函数
     void workerLoop();
@@ -451,7 +479,7 @@ private:
     bool receiveMessage(AgentMessage& msg);
     
     // 获取本机 IP 地址
-    std::string getLocalIpAddress();
+    std::string getLocalIpAddress() const;
     
     // 服务器地址和端口
     std::string serverAddr_;
@@ -468,7 +496,16 @@ private:
     
     // socket fd
     int sockFd_;
-    
+
+    // TLS 传输层（nullptr 表示明文）
+    std::unique_ptr<TlsTransport> tls_;
+
+    // 是否使用 TLS
+    bool useTls_{false};
+
+    // TLS CA 文件路径
+    std::string tlsCaFile_;
+
     // 心跳间隔
     int heartbeatInterval_;
     

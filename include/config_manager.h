@@ -38,6 +38,12 @@ struct ClusterConfig {
     int reverseTunnelAcceptTimeoutMs = 7000;
     int forwardTaskThreads = 4;
     int bridgeIdleTimeoutSeconds = 300;
+
+    // TLS for agent/admin control channel
+    bool tlsEnabled = false;
+    std::string tlsCertFile;
+    std::string tlsKeyFile;
+    std::string tlsCaFile;
 };
 
 // ============================================
@@ -79,10 +85,10 @@ struct SecurityConfig {
     int maxConnectionsPerMinute = 0;  // 0 表示不限流
     std::string usersFile = "/etc/ssh_jump/users.conf";  // 用户认证文件路径
     std::string targetKnownHostsFile = "/var/lib/ssh_jump/target_known_hosts";
-    bool targetHostKeyTrustOnFirstUse = true;
+    bool targetHostKeyTrustOnFirstUse = false;
 
     // 目标连接凭据配置（用于连接到 Agent）
-    std::string defaultTargetUser = "root";           // 默认目标用户
+    std::string defaultTargetUser;                    // 默认目标用户（不再默认 root，必须显式指定）
     std::string defaultTargetPassword;                // 默认目标密码（建议使用私钥）
     std::string defaultTargetPrivateKey;              // 默认目标私钥路径
     std::string defaultTargetPrivateKeyPassword;      // 私钥密码（如果有）

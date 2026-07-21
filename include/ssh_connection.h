@@ -32,6 +32,9 @@ class SSHConnection : public std::enable_shared_from_this<SSHConnection> {
   // 开始处理
   void start();
 
+  // 请求关闭连接（可从其他线程安全调用）
+  void requestClose();
+
   // 关闭连接
   void close();
 
@@ -137,6 +140,17 @@ class SSHConnection : public std::enable_shared_from_this<SSHConnection> {
 
   // 互斥锁
   mutable std::mutex mutex_;
+
+  // 状态锁：start()/handleSession() 持有 shared_lock，close() 持有 unique_lock，
+  // 保证不会在其他线程仍使用 libssh session/channel 时释放资源。
+  mutable std::shared_mutex stateMutex_;
+
+  // 关闭标志
+  std::atomic<bool> closeRequested_{false};
+  std::atomic<bool> closed_{false};
+
+  // 拥有连接的线程 ID（start() 运行的线程）
+  std::thread::id ownerThreadId_;
 
   // 交互式会话
   std::shared_ptr<InteractiveSession> interactiveSession_;

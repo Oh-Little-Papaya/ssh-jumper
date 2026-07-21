@@ -533,9 +533,10 @@ bool ConfigManager::verifyPbkdf2Password(const std::string& password, const std:
         return false;
     }
 
+    constexpr int kMaxPbkdf2Iterations = 500000;
     const int iterations = safeStringToInt(parts[1], -1);
-    if (iterations <= 0 || iterations > 10000000) {
-        LOG_ERROR("Invalid PBKDF2 iteration count");
+    if (iterations <= 0 || iterations > kMaxPbkdf2Iterations) {
+        LOG_ERROR("Invalid or excessive PBKDF2 iteration count: " + std::to_string(iterations));
         return false;
     }
     std::string saltHex = parts[2];
@@ -623,41 +624,48 @@ std::string ConfigManager::generateSalt(size_t length) {
 }
 
 bool ConfigManager::verifyUserPassword(const std::string& username, const std::string& password) {
-    std::unique_lock<std::shared_mutex> lock(configMutex_);
+    bool isPbkdf2 = false;
+    std::string storedHash;
 
-    auto it = serverConfig_.users.find(username);
-    if (it == serverConfig_.users.end()) {
-        return false;
+    {
+        std::shared_lock<std::shared_mutex> lock(configMutex_);
+        auto it = serverConfig_.users.find(username);
+        if (it == serverConfig_.users.end()) {
+            return false;
+        }
+        if (!it->second.enabled) {
+            return false;
+        }
+        storedHash = it->second.passwordHash;
+        isPbkdf2 = it->second.isPbkdf2Hash();
     }
 
-    if (!it->second.enabled) {
-        return false;
-    }
-
-    const std::string& storedHash = it->second.passwordHash;
-
-    // 检查哈希格式，选择对应的验证方法
-    if (it->second.isPbkdf2Hash()) {
-        // 新版 PBKDF2 格式
+    if (isPbkdf2) {
         return verifyPbkdf2Password(password, storedHash);
-    } else {
-        // 旧版 SHA256 格式（向后兼容）
-        bool valid = verifySha256Password(password, storedHash);
+    }
 
-        // 如果验证成功，自动升级为 PBKDF2 格式
-        if (valid) {
-            std::string newHash = hashPasswordPbkdf2(password);
-            if (!newHash.empty()) {
-                it->second.passwordHash = newHash;
-                if (!saveUsersUnlocked()) {
-                    LOG_WARN("Failed to persist upgraded password hash for user " + username);
-                }
+    // 旧版 SHA256 格式（向后兼容，已废弃，登录成功后自动升级）
+    bool valid = verifySha256Password(password, storedHash);
+    if (!valid) {
+        return false;
+    }
+
+    LOG_WARN("User " + username +
+             " authenticated with deprecated SHA256 hash; upgrading to PBKDF2");
+    std::string newHash = hashPasswordPbkdf2(password);
+    if (!newHash.empty()) {
+        std::unique_lock<std::shared_mutex> lock(configMutex_);
+        auto it = serverConfig_.users.find(username);
+        if (it != serverConfig_.users.end() && it->second.enabled) {
+            it->second.passwordHash = newHash;
+            if (!saveUsersUnlocked()) {
+                LOG_WARN("Failed to persist upgraded password hash for user " + username);
+            } else {
                 LOG_INFO("Upgraded password hash for user " + username + " to PBKDF2");
             }
         }
-
-        return valid;
     }
+    return true;
 }
 
 bool ConfigManager::verifyUserPublicKey(const std::string& username, const std::string& publicKey) {

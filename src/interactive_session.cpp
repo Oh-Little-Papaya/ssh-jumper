@@ -13,6 +13,7 @@
 #include "asset_manager.h"
 #include "ssh_server.h"
 #include "config_manager.h"
+#include "session_recorder.h"
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -451,10 +452,11 @@ bool SSHClient::executeCommand(const std::string& command, std::string& output, 
 }
 
 int SSHClient::write(const char* data, size_t len) {
+    std::lock_guard<std::mutex> lock(mutex_);
     if (!channel_) {
         return -1;
     }
-    
+
     int ret = ssh_channel_write(channel_, data, len);
     if (ret < 0 && ret != SSH_AGAIN) {
         LOG_ERROR("Write to channel failed: " + std::to_string(ret));
@@ -463,6 +465,7 @@ int SSHClient::write(const char* data, size_t len) {
 }
 
 int SSHClient::read(char* buffer, size_t len) {
+    std::lock_guard<std::mutex> lock(mutex_);
     if (!channel_) {
         return -1;
     }
@@ -473,6 +476,11 @@ int SSHClient::read(char* buffer, size_t len) {
         LOG_ERROR("Read from channel failed: " + std::to_string(ret));
     }
     return ret;
+}
+
+bool SSHClient::isChannelEof() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return channel_ && ssh_channel_is_eof(channel_);
 }
 
 int SSHClient::onRead() {
@@ -512,9 +520,11 @@ void SSHClient::setNonBlockingMode() {
 // ============================================
 
 DataBridge::DataBridge(std::shared_ptr<SSHConnection> userConn,
-                       std::shared_ptr<SSHClient> targetClient)
+                       std::shared_ptr<SSHClient> targetClient,
+                       std::shared_ptr<SessionRecorder> recorder)
     : userConn_(userConn)
     , targetClient_(targetClient)
+    , recorder_(recorder)
     , running_(false) {
 }
 
@@ -559,6 +569,9 @@ void DataBridge::userToTargetLoop() {
 
         int n = userConn_->readChannel(buffer, sizeof(buffer), 1);
         if (n > 0) {
+            if (recorder_) {
+                recorder_->record(SessionRecorder::Direction::USER_INPUT, buffer, n);
+            }
             int written = 0;
             while (written < n) {
                 int ret = targetClient_->write(buffer + written, n - written);
@@ -600,6 +613,9 @@ void DataBridge::targetToUserLoop() {
     while (running_) {
         int n = targetClient_->read(buffer, sizeof(buffer));
         if (n > 0) {
+            if (recorder_) {
+                recorder_->record(SessionRecorder::Direction::SERVER_OUTPUT, buffer, n);
+            }
             if (!userConn_->hasSession() || !userConn_->hasChannel()) {
                 break;
             }
@@ -629,8 +645,7 @@ void DataBridge::targetToUserLoop() {
 
         // n == 0 时需要检查是否 EOF
         if (n == 0) {
-            auto targetChannel = targetClient_->getChannel();
-            if (targetChannel && ssh_channel_is_eof(targetChannel)) {
+            if (targetClient_->isChannelEof()) {
                 // 目标连接已关闭（用户执行了 exit）
                 LOG_INFO("Target channel EOF, closing connection");
                 break;
@@ -863,6 +878,9 @@ bool InteractiveSession::tryAttachTmuxSession() {
         }
         const auto& asset = *assetOpt;
         if (!asset.isOnline) {
+            continue;
+        }
+        if (!assetManager_->canUserAccess(username_, asset.id)) {
             continue;
         }
 
@@ -1123,7 +1141,7 @@ std::vector<AssetInfo> InteractiveSession::parseUserInput(const std::string& inp
             int idx = std::stoi(input.substr(1)) - 1;
             if (idx >= 0) {
                 auto asset = resolveRecentAsset(static_cast<size_t>(idx));
-                if (asset) {
+                if (asset && assetManager_->canUserAccess(username_, asset->id)) {
                     matches.push_back(*asset);
                 }
             }
@@ -1210,7 +1228,12 @@ bool InteractiveSession::connectToAsset(const AssetInfo& asset, bool requireTmux
     // 从配置获取目标连接凭据
     auto& configManager = ConfigManager::getInstance();
     const auto securityConfig = configManager.getServerConfig().security;
-    std::string targetUser = securityConfig.defaultTargetUser.empty() ? "root" : securityConfig.defaultTargetUser;
+    if (securityConfig.defaultTargetUser.empty()) {
+        sendToUser("\r\n\033[31m连接失败: 未配置默认目标用户，请使用 --default-target-user 指定\033[0m\r\n");
+        state_ = SessionState::MENU;
+        return false;
+    }
+    std::string targetUser = securityConfig.defaultTargetUser;
     std::string targetPassword = securityConfig.defaultTargetPassword;
     std::string targetPrivateKey = securityConfig.defaultTargetPrivateKey;
     int forwardFd = -1;
@@ -1247,6 +1270,18 @@ bool InteractiveSession::connectToAsset(const AssetInfo& asset, bool requireTmux
     }
     
     const auto config = ConfigManager::getInstance().getServerConfig();
+
+    // 启动会话录制（如果启用）
+    std::shared_ptr<SessionRecorder> recorder;
+    if (config.logging.sessionRecording && !config.logging.sessionPath.empty()) {
+        recorder = std::make_shared<SessionRecorder>();
+        if (!recorder->startRecording(config.logging.sessionPath, username_, asset.id, asset.hostname)) {
+            LOG_WARN("Failed to start session recording for user " + username_ +
+                     " on asset " + asset.hostname);
+            recorder.reset();
+        }
+    }
+
     bool useTmux = false;
     std::string tmuxSessionName;
     if (config.tmux.enabled) {
@@ -1315,7 +1350,7 @@ bool InteractiveSession::connectToAsset(const AssetInfo& asset, bool requireTmux
     recordRecentAccess(asset.id, asset.hostname);
 
     // 创建数据桥接
-    currentBridge_ = std::make_shared<DataBridge>(connection_.lock(), targetClient);
+    currentBridge_ = std::make_shared<DataBridge>(connection_.lock(), targetClient, recorder);
     currentBridge_->start();
 
     state_ = SessionState::FORWARDING;
@@ -1647,7 +1682,7 @@ bool InteractiveSession::handleEmptyMenuSelection(const std::string& input) {
                     int index = std::stoi(input.substr(1)) - 1;
                     if (index >= 0) {
                         auto asset = resolveRecentAsset(static_cast<size_t>(index));
-                        if (asset) {
+                        if (asset && assetManager_->canUserAccess(username_, asset->id)) {
                             sendToUser("\r\n\033[90m尝试连接最近访问...\033[0m\r\n");
                             return connectToAsset(*asset);
                         }

@@ -61,11 +61,14 @@ constexpr int DEFAULT_HEARTBEAT_INTERVAL = 30; // 秒
 constexpr int DEFAULT_CONNECTION_TIMEOUT = 300; // 秒
 
 // 事件类型
-enum class EventType {
+enum class EventType : uint8_t {
     READ = 0x01,
     WRITE = 0x02,
     ERROR = 0x04,
-    HUP = 0x08
+    HUP = 0x08,
+    READ_ERROR = 0x05,
+    READ_ERROR_HUP = 0x0D,
+    ALL = 0x0F
 };
 
 inline EventType operator|(EventType a, EventType b) {
@@ -77,7 +80,7 @@ inline bool operator&(EventType a, EventType b) {
 }
 
 // 连接状态
-enum class ConnectionState {
+enum class ConnectionState : std::uint8_t {
     INITIALIZING,
     HANDSHAKING,
     AUTHENTICATING,
@@ -99,7 +102,7 @@ enum class AgentMessageType : uint8_t {
 };
 
 // 日志级别
-enum class LogLevel {
+enum class LogLevel : std::uint8_t {
     DEBUG = 0,
     INFO = 1,
     WARN = 2,
@@ -151,7 +154,7 @@ inline void log(LogLevel level, const std::string& msg) {
     static std::mutex g_logMutex;
     std::lock_guard<std::mutex> lock(g_logMutex);
     std::cout << "[" << timeStr << "][" << levelStr[static_cast<int>(level)]
-              << "] " << safeMsg << std::endl;
+              << "] " << safeMsg << '\n';
 }
 
 #define LOG_DEBUG(msg) log(LogLevel::DEBUG, msg)
@@ -161,7 +164,7 @@ inline void log(LogLevel level, const std::string& msg) {
 #define LOG_FATAL(msg) log(LogLevel::FATAL, msg)
 
 // 错误码
-enum class ErrorCode {
+enum class ErrorCode : std::int8_t {
     SUCCESS = 0,
     INVALID_PARAM = -1,
     SOCKET_ERROR = -2,
@@ -251,7 +254,7 @@ public:
     
     // 写入数据
     void append(const char* data, size_t len) {
-        if (!data || len == 0) {
+        if (data == nullptr || len == 0) {
             return;
         }
         ensureWritableBytes(len);

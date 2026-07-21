@@ -21,8 +21,12 @@
 #include <sstream>
 #include <cstring>
 #include <cerrno>
+#include <filesystem>
 #include <iomanip>
 #include <sys/stat.h>
+#include <unistd.h>
+
+namespace fs = std::filesystem;
 
 constexpr const char* DEFAULT_USERS_FILE = "/etc/ssh_jump/users.conf";
 
@@ -32,6 +36,17 @@ std::string trimString(const std::string& str) {
     if (start == std::string::npos) return "";
     size_t end = str.find_last_not_of(" \t\n\r");
     return str.substr(start, end - start + 1);
+}
+
+// 从文件读取令牌/密码并移除首尾空白（包括结尾换行）
+std::string readTokenFromFile(const std::string& path) {
+    std::ifstream in(path);
+    if (!in) {
+        std::cerr << "Failed to read file: " << path << " (" << std::strerror(errno) << ")" << std::endl;
+        return "";
+    }
+    std::string token((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    return trimString(token);
 }
 
 std::vector<std::string> splitString(const std::string& str, char delimiter) {
@@ -102,6 +117,34 @@ std::vector<UserInfo> loadUsers(const std::string& path) {
     return users;
 }
 
+// 原子写文件：先写入临时文件，设置权限后再 rename 到目标路径
+bool atomicWriteFile(const std::string& path, const std::string& content) {
+    const fs::path targetPath(path);
+    const fs::path tempPath = targetPath.parent_path() /
+                              (std::string(".") + targetPath.filename().string() +
+                               ".tmp." + std::to_string(getpid()));
+    try {
+        std::ofstream file(tempPath, std::ios::out | std::ios::trunc);
+        if (!file.is_open()) {
+            std::cerr << "Error: Cannot open temp file for writing: " << tempPath << std::endl;
+            return false;
+        }
+        file << content;
+        file.close();
+
+        if (chmod(tempPath.c_str(), 0600) != 0) {
+            std::cerr << "Warning: Failed to set secure permissions on " << tempPath << std::endl;
+        }
+
+        fs::rename(tempPath, targetPath);
+        return true;
+    } catch (const std::exception& e) {
+        std::cerr << "Error: Failed to write " << path << ": " << e.what() << std::endl;
+        try { fs::remove(tempPath); } catch (...) {}
+        return false;
+    }
+}
+
 // 保存用户文件
 bool saveUsers(const std::string& path, const std::vector<UserInfo>& users) {
     // 确保目录存在
@@ -118,31 +161,29 @@ bool saveUsers(const std::string& path, const std::vector<UserInfo>& users) {
         }
     }
 
-    std::ofstream file(path, std::ios::out | std::ios::trunc);
-    if (!file.is_open()) {
-        std::cerr << "Error: Cannot open file for writing: " << path << std::endl;
+    std::ostringstream oss;
+    oss << "# SSH Jump Server Users Configuration\n";
+    oss << "# Format: username = password_hash [:public_key] [:must_change] [:disabled]\n";
+    oss << "# Use this tool to manage users - do not edit manually\n\n";
+
+    for (const auto& user : users) {
+        oss << user.username << " = " << user.passwordHash;
+        if (!user.publicKey.empty()) {
+            oss << " : " << user.publicKey;
+        }
+        if (user.mustChangePassword) {
+            oss << " : must_change";
+        }
+        if (!user.enabled) {
+            oss << " : disabled";
+        }
+        oss << "\n";
+    }
+
+    if (!atomicWriteFile(path, oss.str())) {
         return false;
     }
 
-    file << "# SSH Jump Server Users Configuration\n";
-    file << "# Format: username = password_hash [:public_key] [:must_change] [:disabled]\n";
-    file << "# Use this tool to manage users - do not edit manually\n\n";
-
-    for (const auto& user : users) {
-        file << user.username << " = " << user.passwordHash;
-        if (!user.publicKey.empty()) {
-            file << " : " << user.publicKey;
-        }
-        if (user.mustChangePassword) {
-            file << " : must_change";
-        }
-        if (!user.enabled) {
-            file << " : disabled";
-        }
-        file << "\n";
-    }
-
-    file.close();
     if (chmod(path.c_str(), 0600) != 0) {
         std::cerr << "Warning: Failed to set secure permissions on " << path << std::endl;
     }
@@ -328,15 +369,18 @@ void printHelp(const char* programName) {
     std::cout << std::endl;
     std::cout << "Usage:" << std::endl;
     std::cout << "  " << programName << " --create-user <username> --password <password> [options]" << std::endl;
+    std::cout << "  " << programName << " --create-user <username> --password-file <path> [options]" << std::endl;
     std::cout << "  " << programName << " --delete-user <username> [options]" << std::endl;
     std::cout << "  " << programName << " --list-users [options]" << std::endl;
     std::cout << "  " << programName << " --change-password <username> --password <password> [options]" << std::endl;
+    std::cout << "  " << programName << " --change-password <username> --password-file <path> [options]" << std::endl;
     std::cout << "  " << programName << " --set-public-key <username> --key <public_key> [options]" << std::endl;
     std::cout << "  " << programName << " --enable-user <username> [options]" << std::endl;
     std::cout << "  " << programName << " --disable-user <username> [options]" << std::endl;
     std::cout << std::endl;
     std::cout << "Options:" << std::endl;
     std::cout << "  --users-file <path>     Users configuration file (default: " << DEFAULT_USERS_FILE << ")" << std::endl;
+    std::cout << "  --password-file <path>  Read password from file" << std::endl;
     std::cout << "  --must-change           User must change password on first login" << std::endl;
     std::cout << "  --help, -h              Show this help message" << std::endl;
     std::cout << std::endl;
@@ -389,6 +433,8 @@ int main(int argc, char* argv[]) {
             username = argv[++i];
         } else if (arg == "--password" && i + 1 < argc) {
             password = argv[++i];
+        } else if (arg == "--password-file" && i + 1 < argc) {
+            password = readTokenFromFile(argv[++i]);
         } else if (arg == "--key" && i + 1 < argc) {
             publicKey = argv[++i];
         } else if (arg == "--users-file" && i + 1 < argc) {
@@ -398,10 +444,18 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    // 环境变量兜底
+    if (password.empty()) {
+        const char* envPassword = std::getenv("SSH_JUMP_USER_PASSWORD");
+        if (envPassword && envPassword[0] != '\0') {
+            password = envPassword;
+        }
+    }
+
     // 执行命令
     if (command == "create") {
         if (username.empty() || password.empty()) {
-            std::cerr << "Error: --create-user requires --password" << std::endl;
+            std::cerr << "Error: --create-user requires --password or --password-file" << std::endl;
             return 1;
         }
         return createUser(usersFile, username, password, mustChange) ? 0 : 1;
@@ -416,7 +470,7 @@ int main(int argc, char* argv[]) {
         return 0;
     } else if (command == "change-password") {
         if (username.empty() || password.empty()) {
-            std::cerr << "Error: --change-password requires --password" << std::endl;
+            std::cerr << "Error: --change-password requires --password or --password-file" << std::endl;
             return 1;
         }
         return changePassword(usersFile, username, password, mustChange) ? 0 : 1;

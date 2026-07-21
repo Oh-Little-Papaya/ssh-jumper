@@ -9,6 +9,7 @@
 #include "cluster_manager.h"
 
 #include <getopt.h>
+#include <sys/stat.h>
 
 using namespace sshjump;
 
@@ -21,6 +22,18 @@ void signalHandler(int sig) {
     g_running = 0;
 }
 
+// 从文件读取 token（去除首尾空白和换行）
+std::string readTokenFromFile(const std::string& path) {
+    std::ifstream file(path);
+    if (!file.is_open()) {
+        std::cerr << "Failed to read token file: " << path << '\n';
+        return "";
+    }
+    std::string token((std::istreambuf_iterator<char>(file)),
+                      std::istreambuf_iterator<char>());
+    return trimString(token);
+}
+
 // 打印帮助信息
 void printUsage(const char* program) {
     std::cout << "Usage: " << program << " [options]\n"
@@ -29,8 +42,11 @@ void printUsage(const char* program) {
               << "  -p, --port <port>       Jump server cluster port (default: 8888)\n"
               << "  -i, --id <id>           Agent ID (default: auto-generated)\n"
               << "  -t, --token <token>     Authentication token (required)\n"
+              << "      --token-file <path> Read authentication token from file\n"
               << "  -n, --hostname <name>   Hostname to register\n"
               << "  -I, --ip <ip>           Local IP address to report (auto-detect if not set)\n"
+              << "      --cluster-tls       Use TLS for control channel\n"
+              << "      --cluster-tls-ca <path> CA certificate for verifying server (required with --cluster-tls if server uses non-system CA)\n"
               << "  -d, --daemon            Run as daemon\n"
               << "  -v, --verbose           Verbose output\n"
               << "  -h, --help              Show this help message\n"
@@ -80,11 +96,14 @@ bool daemonize() {
         LOG_ERROR("Failed to change working directory to /: " + std::string(strerror(errno)));
         return false;
     }
-    
+
+    // 限制守护进程创建文件的默认权限
+    umask(0077);
+
     close(STDIN_FILENO);
     close(STDOUT_FILENO);
     close(STDERR_FILENO);
-    
+
     const int fd0 = open("/dev/null", O_RDONLY);
     const int fd1 = open("/dev/null", O_WRONLY);
     const int fd2 = open("/dev/null", O_WRONLY);
@@ -92,7 +111,17 @@ bool daemonize() {
         LOG_ERROR("Failed to redirect standard streams");
         return false;
     }
-    
+
+    if (dup2(fd0, STDIN_FILENO) < 0 || dup2(fd1, STDOUT_FILENO) < 0 ||
+        dup2(fd2, STDERR_FILENO) < 0) {
+        LOG_ERROR("Failed to dup2 standard streams");
+        return false;
+    }
+
+    if (fd0 > STDERR_FILENO) close(fd0);
+    if (fd1 > STDERR_FILENO) close(fd1);
+    if (fd2 > STDERR_FILENO) close(fd2);
+
     return true;
 }
 
@@ -104,6 +133,8 @@ int main(int argc, char* argv[]) {
     std::string authToken;
     std::string hostname;
     std::string localIp;
+    bool useClusterTls = false;
+    std::string clusterTlsCaFile;
     bool runAsDaemon = false;
     bool verbose = false;
     
@@ -113,8 +144,11 @@ int main(int argc, char* argv[]) {
         {"port", required_argument, nullptr, 'p'},
         {"id", required_argument, nullptr, 'i'},
         {"token", required_argument, nullptr, 't'},
+        {"token-file", required_argument, nullptr, 1001},
         {"hostname", required_argument, nullptr, 'n'},
         {"ip", required_argument, nullptr, 'I'},
+        {"cluster-tls", no_argument, nullptr, 1002},
+        {"cluster-tls-ca", required_argument, nullptr, 1003},
         {"daemon", no_argument, nullptr, 'd'},
         {"verbose", no_argument, nullptr, 'v'},
         {"help", no_argument, nullptr, 'h'},
@@ -131,7 +165,7 @@ int main(int argc, char* argv[]) {
             case 'p':
                 serverPort = safeStringToInt(optarg, DEFAULT_CLUSTER_PORT);
                 if (serverPort <= 0 || serverPort > 65535) {
-                    std::cerr << "Invalid port: " << optarg << std::endl;
+                    std::cerr << "Invalid port: " << optarg << '\n';
                     return 1;
                 }
                 break;
@@ -141,11 +175,25 @@ int main(int argc, char* argv[]) {
             case 't':
                 authToken = optarg;
                 break;
+            case 1001: {
+                std::string token = readTokenFromFile(trimString(optarg));
+                if (token.empty()) {
+                    return 1;
+                }
+                authToken = token;
+                break;
+            }
             case 'n':
                 hostname = optarg;
                 break;
             case 'I':
                 localIp = optarg;
+                break;
+            case 1002:
+                useClusterTls = true;
+                break;
+            case 1003:
+                clusterTlsCaFile = optarg;
                 break;
             case 'd':
                 runAsDaemon = true;
@@ -172,17 +220,24 @@ int main(int argc, char* argv[]) {
     
     // 打印版本信息
     printVersion();
-    std::cout << std::endl;
+    std::cout << '\n';
     
     // 验证必需参数
     if (serverAddr.empty()) {
-        std::cerr << "Error: Server address is required (-s option)" << std::endl;
+        std::cerr << "Error: Server address is required (-s option)" << '\n';
         printUsage(argv[0]);
         return 1;
     }
     
     if (authToken.empty()) {
-        std::cerr << "Error: Authentication token is required (-t option)" << std::endl;
+        const char* envToken = std::getenv("SSH_JUMP_AGENT_TOKEN");
+        if (envToken != nullptr && envToken[0] != '\0') {
+            authToken = trimString(envToken);
+        }
+    }
+
+    if (authToken.empty()) {
+        std::cerr << "Error: Authentication token is required (-t or --token-file option, or SSH_JUMP_AGENT_TOKEN env)" << '\n';
         printUsage(argv[0]);
         return 1;
     }
@@ -198,6 +253,9 @@ int main(int argc, char* argv[]) {
     LOG_INFO("  Agent ID: " + agentId);
     LOG_INFO("  Hostname: " + hostname);
     LOG_INFO("  Local IP: " + (localIp.empty() ? std::string("(auto-detect)") : localIp));
+    if (useClusterTls) {
+        LOG_INFO("  Control channel: TLS");
+    }
     
     // 守护进程化
     if (runAsDaemon) {
@@ -220,7 +278,11 @@ int main(int argc, char* argv[]) {
         LOG_FATAL("Failed to initialize agent");
         return 1;
     }
-    
+
+    if (useClusterTls) {
+        agent.setTlsOptions(true, clusterTlsCaFile);
+    }
+
     // 注册到集群
     LOG_INFO("Registering to cluster...");
     if (!agent.registerToCluster({})) {

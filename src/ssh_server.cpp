@@ -253,12 +253,12 @@ void ConnectionPool::cleanupTimeoutConnections(int timeoutSeconds) {
     }
   }
 
-  // 关闭超时连接
+  // 请求关闭超时连接（让连接线程自行完成清理，避免跨线程 close 引发数据竞争）
   for (const auto& id : toRemove) {
     auto conn = getConnection(id);
     if (conn) {
-      LOG_INFO("Closing timeout connection, id=" + id);
-      conn->close();
+      LOG_INFO("Requesting close for timeout connection, id=" + id);
+      conn->requestClose();
     }
     removeConnection(id);
   }
@@ -373,61 +373,70 @@ bool SSHConnection::isChannelEof() const {
 }
 
 void SSHConnection::start() {
+  ownerThreadId_ = std::this_thread::get_id();
+  closeRequested_ = false;
+  closed_ = false;
+
   std::shared_ptr<ssh_session_struct> sessionHolder;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     sessionHolder = sessionHolder_;
   }
-  ssh_session session = reinterpret_cast<ssh_session>(sessionHolder.get());
-  if (!session) {
-    LOG_ERROR("SSH session is null at start");
-    close();
-    return;
-  }
 
-  const auto config = ConfigManager::getInstance().getServerConfig();
-  const int authMethodsMask = resolveAuthMethodsMask(config.ssh.authMethods);
-  const long handshakeTimeoutSeconds = kServerHandshakeTimeoutSeconds;
-  ssh_options_set(session, SSH_OPTIONS_TIMEOUT, &handshakeTimeoutSeconds);
-
-  // 注册服务端认证回调，避免使用已弃用的 ssh_message_auth_* 接口。
-  memset(&serverCallbacks_, 0, sizeof(serverCallbacks_));
-  serverCallbacks_.userdata = this;
-  serverCallbacks_.auth_password_function = &SSHConnection::onAuthPassword;
-  serverCallbacks_.auth_pubkey_function = &SSHConnection::onAuthPublickey;
-  ssh_callbacks_init(&serverCallbacks_);
-  if (ssh_set_server_callbacks(session, &serverCallbacks_) != SSH_OK) {
-    LOG_ERROR("Failed to set server callbacks: " +
-              std::string(ssh_get_error(session)));
-    close();
-    return;
-  }
-  ssh_set_message_callback(session, &SSHConnection::onMessage, this);
-  ssh_set_auth_methods(session, authMethodsMask);
-
-  // 处理密钥交换
-  int rc = ssh_handle_key_exchange(session);
-  if (rc != SSH_OK) {
-    LOG_ERROR("SSH key exchange failed: " +
-              std::string(ssh_get_error(session)));
-    close();
-    return;
-  }
-
-  handshakeComplete_ = true;
-  LOG_INFO("SSH handshake successful, id=" + connId_);
-
-  // 添加到连接池
-  server_->getConnectionPool()->addConnection(connId_, shared_from_this());
-
-  // 回调驱动认证阶段
-  ssh_set_blocking(session, 0);
-  while (!authenticated_ && ssh_is_connected(session)) {
-    if (ssh_execute_message_callbacks(session) != SSH_OK) {
-      break;
+  {
+    std::shared_lock<std::shared_mutex> stateLock(stateMutex_);
+    if (closeRequested_) {
+      return;
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
+
+    ssh_session session = reinterpret_cast<ssh_session>(sessionHolder.get());
+    if (!session) {
+      LOG_ERROR("SSH session is null at start");
+      return;
+    }
+
+    const auto config = ConfigManager::getInstance().getServerConfig();
+    const int authMethodsMask = resolveAuthMethodsMask(config.ssh.authMethods);
+    const long handshakeTimeoutSeconds = kServerHandshakeTimeoutSeconds;
+    ssh_options_set(session, SSH_OPTIONS_TIMEOUT, &handshakeTimeoutSeconds);
+
+    // 注册服务端认证回调，避免使用已弃用的 ssh_message_auth_* 接口。
+    memset(&serverCallbacks_, 0, sizeof(serverCallbacks_));
+    serverCallbacks_.userdata = this;
+    serverCallbacks_.auth_password_function = &SSHConnection::onAuthPassword;
+    serverCallbacks_.auth_pubkey_function = &SSHConnection::onAuthPublickey;
+    ssh_callbacks_init(&serverCallbacks_);
+    if (ssh_set_server_callbacks(session, &serverCallbacks_) != SSH_OK) {
+      LOG_ERROR("Failed to set server callbacks: " +
+                std::string(ssh_get_error(session)));
+      return;
+    }
+    ssh_set_message_callback(session, &SSHConnection::onMessage, this);
+    ssh_set_auth_methods(session, authMethodsMask);
+
+    // 处理密钥交换
+    int rc = ssh_handle_key_exchange(session);
+    if (rc != SSH_OK) {
+      LOG_ERROR("SSH key exchange failed: " +
+                std::string(ssh_get_error(session)));
+      return;
+    }
+
+    handshakeComplete_ = true;
+    LOG_INFO("SSH handshake successful, id=" + connId_);
+
+    // 添加到连接池
+    server_->getConnectionPool()->addConnection(connId_, shared_from_this());
+
+    // 回调驱动认证阶段
+    ssh_set_blocking(session, 0);
+    while (!authenticated_ && ssh_is_connected(session) && !closeRequested_) {
+      if (ssh_execute_message_callbacks(session) != SSH_OK) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }  // release stateLock before close/handleSession
 
   if (!authenticated_) {
     LOG_WARN("Authentication failed or cancelled, id=" + connId_);
@@ -437,9 +446,37 @@ void SSHConnection::start() {
 
   // 继续处理通道请求
   handleSession();
+
+  // 确保资源被释放（如果 handleSession 不是通过 close() 结束的）
+  close();
+}
+
+void SSHConnection::requestClose() {
+  closeRequested_ = true;
+
+  std::shared_ptr<InteractiveSession> is;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    is = interactiveSession_;
+  }
+
+  if (is) {
+    is->stop();
+  }
 }
 
 void SSHConnection::close() {
+  if (closed_.exchange(true)) {
+    return;
+  }
+
+  const bool sameThread = (std::this_thread::get_id() == ownerThreadId_);
+  if (!sameThread) {
+    // 从其他线程关闭时，先通知连接线程停止，再等待其退出 libssh 调用窗口
+    requestClose();
+    std::unique_lock<std::shared_mutex> lock(stateMutex_);
+  }
+
   std::shared_ptr<InteractiveSession> interactiveSession;
   std::shared_ptr<ssh_session_struct> sessionHolder;
   ssh_channel channel = nullptr;
@@ -483,7 +520,8 @@ void SSHConnection::handleSession() {
     return;
   }
 
-  while (ssh_is_connected(session)) {
+  std::shared_lock<std::shared_mutex> stateLock(stateMutex_);
+  while (ssh_is_connected(session) && !closeRequested_) {
     if (ssh_execute_message_callbacks(session) != SSH_OK) {
       if (ssh_is_connected(session)) {
         LOG_ERROR("Failed to process SSH messages: " +
@@ -493,6 +531,9 @@ void SSHConnection::handleSession() {
     }
 
     if (interactiveSessionRequested_.exchange(false)) {
+      // 进入交互会话前释放 stateLock，避免 close() 死锁；
+      // 交互会话结束时会从当前线程调用 close()。
+      stateLock.unlock();
       startInteractiveSession();
       return;
     }
@@ -750,21 +791,38 @@ bool SSHServer::initialize(const std::string& listenAddr, int port,
   }
 
   // 设置监听地址和端口
-  ssh_bind_options_set(sshbind_, SSH_BIND_OPTIONS_BINDADDR, listenAddr.c_str());
-  ssh_bind_options_set(sshbind_, SSH_BIND_OPTIONS_BINDPORT_STR,
-                       std::to_string(port).c_str());
+  if (ssh_bind_options_set(sshbind_, SSH_BIND_OPTIONS_BINDADDR, listenAddr.c_str()) != 0) {
+    LOG_ERROR("Failed to set bind address: " + listenAddr);
+    ssh_bind_free(sshbind_);
+    sshbind_ = nullptr;
+    return false;
+  }
+  if (ssh_bind_options_set(sshbind_, SSH_BIND_OPTIONS_BINDPORT_STR,
+                           std::to_string(port).c_str()) != 0) {
+    LOG_ERROR("Failed to set bind port: " + std::to_string(port));
+    ssh_bind_free(sshbind_);
+    sshbind_ = nullptr;
+    return false;
+  }
 
   // 设置主机密钥（RSA）
   if (!hostKeyPath.empty()) {
     std::string rsaKeyPath = hostKeyPath;
-    ssh_bind_options_set(sshbind_, SSH_BIND_OPTIONS_RSAKEY, rsaKeyPath.c_str());
+    if (ssh_bind_options_set(sshbind_, SSH_BIND_OPTIONS_RSAKEY, rsaKeyPath.c_str()) != 0) {
+      LOG_ERROR("Failed to set RSA host key: " + rsaKeyPath);
+      ssh_bind_free(sshbind_);
+      sshbind_ = nullptr;
+      return false;
+    }
 
     // 也尝试设置 ECDSA 密钥（如果存在）
     std::string ecdsaKeyPath = hostKeyPath + "_ecdsa";
     struct stat st;
     if (stat(ecdsaKeyPath.c_str(), &st) == 0) {
-      ssh_bind_options_set(sshbind_, SSH_BIND_OPTIONS_ECDSAKEY,
-                           ecdsaKeyPath.c_str());
+      if (ssh_bind_options_set(sshbind_, SSH_BIND_OPTIONS_ECDSAKEY,
+                               ecdsaKeyPath.c_str()) != 0) {
+        LOG_WARN("Failed to set ECDSA host key: " + ecdsaKeyPath);
+      }
     }
   }
 
