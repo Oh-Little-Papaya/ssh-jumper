@@ -92,14 +92,29 @@ rm -rf /tmp/ssh_jump_build
   -a 8888 \
   --listen-address 0.0.0.0 \
   --cluster-listen-address 0.0.0.0 \
-  --token <cluster-token> \
-  --admin-token <admin-token> \
-  --user admin:ChangeMe123! \
+  --token <CLUSTER_TOKEN> \
+  --admin-token <ADMIN_TOKEN> \
+  --user admin:<GENERATE_STRONG_PASSWORD> \
   --child-node public-mgr-01:jump.example.com:2222:8888:public-mgr-01 \
   --default-target-user root
 ```
 
+**安全提示：** `<CLUSTER_TOKEN>`、`<ADMIN_TOKEN>` 和 `<GENERATE_STRONG_PASSWORD>` 必须替换为强随机值，禁止将真实 secret 提交到代码仓库或 systemd 单元文件中。生产环境请通过 `EnvironmentFile` 注入（见下节）。
+
 ### 5. Systemd 服务配置
+
+创建环境文件 `/etc/ssh_jump/server.env`（权限 `0600`）：
+
+```bash
+sudo install -m 0600 /dev/null /etc/ssh_jump/server.env
+sudo cat > /etc/ssh_jump/server.env << 'EOF'
+CLUSTER_TOKEN=<GENERATE_STRONG_RANDOM_TOKEN>
+ADMIN_TOKEN=<GENERATE_STRONG_RANDOM_TOKEN>
+BOOTSTRAP_ADMIN_PASSWORD=<GENERATE_STRONG_PASSWORD>
+EOF
+sudo chmod 600 /etc/ssh_jump/server.env
+sudo chown sshjump:sshjump /etc/ssh_jump/server.env
+```
 
 创建服务文件 `/etc/systemd/system/ssh-jump-server.service`：
 
@@ -112,7 +127,8 @@ After=network.target
 Type=simple
 User=sshjump
 Group=sshjump
-ExecStart=/opt/ssh_jump/ssh_jump_server -p 2222 -a 8888 --listen-address 0.0.0.0 --cluster-listen-address 0.0.0.0 --token <cluster-token> --admin-token <admin-token> --host-key-path /etc/ssh_jump/host_key --user admin:ChangeMe123! --default-target-user root
+EnvironmentFile=/etc/ssh_jump/server.env
+ExecStart=/opt/ssh_jump/ssh_jump_server -p 2222 -a 8888 --listen-address 0.0.0.0 --cluster-listen-address 0.0.0.0 --token ${CLUSTER_TOKEN} --admin-token ${ADMIN_TOKEN} --host-key-path /etc/ssh_jump/host_key --user admin:${BOOTSTRAP_ADMIN_PASSWORD} --default-target-user root
 ExecReload=/bin/kill -HUP $MAINPID
 KillMode=process
 Restart=on-failure
@@ -123,7 +139,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/log/ssh_jump
+ReadWritePaths=/etc/ssh_jump /var/log/ssh_jump /var/lib/ssh_jump
 
 # Resource limits
 LimitNOFILE=65535
@@ -132,6 +148,8 @@ LimitNPROC=4096
 [Install]
 WantedBy=multi-user.target
 ```
+
+> **注意：** 环境变量会在 `ExecStart` 启动时被解析为实际值并传入进程参数列表。虽然 systemd 单元文件本身不再包含明文 secret，但仍需确保 `/etc/ssh_jump/server.env` 权限为 `0600`，且仅 `root`/`sshjump` 用户可读取。若需要更高安全性，未来版本应让服务端直接从环境变量读取 token 而不再出现在命令行中。
 
 创建 Agent 服务模板 `/etc/systemd/system/ssh-jump-agent@.service`：
 
@@ -142,7 +160,7 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart=/opt/ssh_jump/ssh_jump_agent -s jump.example.com -p 8888 -i %i -t REPLACE_WITH_TOKEN -n %i
+ExecStart=/opt/ssh_jump/ssh_jump_agent -s jump.example.com -p 8888 -i %i -t ${CLUSTER_TOKEN} -n %i --cluster-tls --cluster-tls-ca /etc/ssh_jump/cluster_cert.pem
 Restart=on-failure
 RestartSec=10s
 
@@ -177,6 +195,53 @@ sudo iptables -A INPUT -p tcp --dport 8888 -j DROP
 # 保存规则
 sudo netfilter-persistent save
 ```
+
+### 7. 控制通道 TLS（推荐生产启用）
+
+自 2.0.0 起，Agent/管理工具与 Server 之间的控制通道支持 TLS 1.2+ 传输层加密。
+
+**生成服务器证书（测试/内网可用自签）：**
+
+```bash
+sudo openssl req -x509 -newkey rsa:2048 \
+  -keyout /etc/ssh_jump/cluster_key.pem \
+  -out /etc/ssh_jump/cluster_cert.pem \
+  -days 365 -nodes \
+  -subj '/CN=jump.example.com' \
+  -addext 'subjectAltName=DNS:jump.example.com,IP:<SERVER_IP>'
+sudo chmod 600 /etc/ssh_jump/cluster_key.pem
+sudo chown sshjump:sshjump /etc/ssh_jump/cluster_key.pem
+```
+
+**Server 启用 TLS：**
+
+```bash
+/opt/ssh_jump/ssh_jump_server \
+  ... \
+  --cluster-tls-cert /etc/ssh_jump/cluster_cert.pem \
+  --cluster-tls-key /etc/ssh_jump/cluster_key.pem
+```
+
+如需 mTLS，额外指定 `--cluster-tls-ca <ca.pem>`，并要求 Agent/管理工具提供由该 CA 签发的客户端证书。
+
+**Agent 启用 TLS：**
+
+```bash
+/opt/ssh_jump/ssh_jump_agent \
+  -s jump.example.com -p 8888 -i web-01 -t ${CLUSTER_TOKEN} -n web-01 \
+  --cluster-tls --cluster-tls-ca /etc/ssh_jump/cluster_cert.pem
+```
+
+**Admin Tool 启用 TLS：**
+
+```bash
+ssh_jump_cluster_admin_tool --list-nodes \
+  --admin-token ${ADMIN_TOKEN} \
+  --server jump.example.com --port 8888 \
+  --tls-ca /etc/ssh_jump/cluster_cert.pem
+```
+
+> 注意：反向隧道数据通道当前仍使用明文 TCP + 应用层 `callbackToken` 认证；如需要全链路 TLS，建议通过 VPN/专线或额外 TLS 透传层保护。
 
 ## Agent 部署
 
@@ -381,6 +446,35 @@ tar czf "$BACKUP_DIR/logs.tar.gz" /var/log/ssh_jump/
 find /backup/ssh_jump -type d -mtime +30 -exec rm -rf {} \;
 ```
 
+## 升级与 Token 轮换
+
+升级版本或轮换敏感凭证时，建议按以下步骤操作：
+
+```bash
+# 1. 备份配置目录与主机密钥
+sudo cp -a /etc/ssh_jump /backup/ssh_jump/etc_$(date +%Y%m%d)
+sudo cp -a /etc/ssh_jump/host_key* /backup/ssh_jump/keys_$(date +%Y%m%d)
+
+# 2. 停止服务
+sudo systemctl stop ssh-jump-server
+
+# 3. 替换二进制（从新的编译目录）
+sudo cp /tmp/ssh_jump_build/build/ssh_jump_server /opt/ssh_jump/
+sudo cp /tmp/ssh_jump_build/build/ssh_jump_agent /opt/ssh_jump/
+sudo chmod +x /opt/ssh_jump/*
+
+# 4. 如需轮换 token/密码，编辑环境文件
+sudo chmod 600 /etc/ssh_jump/server.env
+sudoedit /etc/ssh_jump/server.env
+
+# 5. 重新加载并启动
+sudo systemctl daemon-reload
+sudo systemctl start ssh-jump-server
+sudo systemctl status ssh-jump-server
+```
+
+> **建议：** 轮换 `CLUSTER_TOKEN` 后，所有 Agent 必须同步更新 token 并重启才能重新注册到集群。
+
 ## 故障排查
 
 ### 常见问题
@@ -416,7 +510,7 @@ find /backup/ssh_jump -type d -mtime +30 -exec rm -rf {} \;
 
 ```bash
 # 前台运行，详细日志
-sudo -u sshjump /opt/ssh_jump/ssh_jump_server -p 2222 -a 8888 --listen-address 0.0.0.0 --cluster-listen-address 0.0.0.0 --token <cluster-token> --admin-token <admin-token> --host-key-path /etc/ssh_jump/host_key --user admin:ChangeMe123! -v
+sudo -u sshjump /opt/ssh_jump/ssh_jump_server -p 2222 -a 8888 --listen-address 0.0.0.0 --cluster-listen-address 0.0.0.0 --token <CLUSTER_TOKEN> --admin-token <ADMIN_TOKEN> --host-key-path /etc/ssh_jump/host_key --user admin:<GENERATE_STRONG_PASSWORD> -v
 
 # 使用 strace
 sudo strace -f -e trace=network /opt/ssh_jump/ssh_jump_server -v

@@ -4,6 +4,23 @@
 
 SSH Jump Server 使用自定义的 Agent 通信协议，基于 TCP 连接，采用二进制消息格式。
 
+自 2.0.0 起，控制通道（Agent 注册、心跳、管理命令）支持可选的 **TLS 1.2+ 传输层加密**。
+服务器端通过 `--cluster-tls-cert`/`--cluster-tls-key` 启用；Agent/管理工具通过 `--cluster-tls` / `--tls-ca` 启用。
+TLS 与应用层 AES-GCM 加密可同时启用，形成传输层 + 应用层双重保护。反向隧道数据通道仍使用应用层一次性 callbackToken 认证，当前版本不强制 TLS。
+
+## TLS 传输层（可选）
+
+控制通道默认监听 TCP，可通过以下方式启用 TLS：
+
+- **Server**: `--cluster-tls-cert <cert.pem> --cluster-tls-key <key.pem> [--cluster-tls-ca <ca.pem>]`
+  - 提供 CA 证书时启用 **mTLS**，要求所有 Agent/管理工具提供由该 CA 签发的客户端证书。
+- **Agent**: `--cluster-tls [--cluster-tls-ca <ca.pem>]`
+  - 指定 CA 时校验服务器证书；不指定时使用系统默认证书存储。
+- **Admin Tool**: `--tls-ca <ca.pem>`
+  - 指定 CA 时通过 TLS 连接服务器并校验证书；否则使用明文 TCP。
+
+连接建立后，二进制消息格式在 TLS 记录层之上传输，握手由 OpenSSL 完成，应用层无需关心。
+
 ## 协议规范
 
 ### 消息格式
@@ -58,7 +75,7 @@ Agent                              Server
   "hostname": "Web Server 01",
   "ip_address": "10.0.1.5",
   "version": "2.0.0",
-  "auth_token": "secret-token"
+  "auth_token": "<CLUSTER_TOKEN>"
 }
 ```
 
@@ -175,7 +192,7 @@ sock.connect(('jump.example.com', 8888))
 payload = json.dumps({
     'agent_id': 'web-server-01',
     'hostname': 'Web Server 01',
-    'auth_token': 'secret-token'
+    'auth_token': '<CLUSTER_TOKEN>'
 }).encode()
 
 # 构建消息头部
@@ -297,8 +314,9 @@ iptables -A INPUT -p tcp --dport 8888 -j DROP
 
 ### 传输加密
 
-- Agent 与服务器之间的通信可使用 TLS 加密（可选配置）
-- SSH 连接使用标准 SSH 加密
+- **Agent 控制通道基于明文 TCP**，不依赖 TLS。该通道应运行在受信任的私有网络或 VPN 中，避免直接暴露到公网。
+- 对于敏感消息（REGISTER、COMMAND、FORWARD_REQUEST 等），系统使用应用层 AES-GCM 加密，密钥派生自预共享 token，实现机密性与完整性保护。
+- SSH 连接使用标准 SSH 加密。
 
 ### 认证机制
 

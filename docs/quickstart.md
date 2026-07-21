@@ -10,6 +10,8 @@
 
 说明：`./scripts/install_project.sh` 会自动识别 `apt-get`、`dnf` 或 `yum`。
 
+安全提示：本指南中的 `<CLUSTER_TOKEN>`、`<ADMIN_TOKEN>` 和 `<GENERATE_STRONG_PASSWORD>` 均为占位符，部署时请替换为强随机值，不要提交到代码仓库。
+
 ## 1. 安装（1 分钟）
 
 ```bash
@@ -36,9 +38,9 @@ sudo ssh_jump_server \
   -a 8888 \
   --listen-address 0.0.0.0 \
   --cluster-listen-address 0.0.0.0 \
-  --token my-secret-token \
-  --admin-token my-admin-secret \
-  --user admin:Admin123! \
+  --token <CLUSTER_TOKEN> \
+  --admin-token <ADMIN_TOKEN> \
+  --user admin:<GENERATE_STRONG_PASSWORD> \
   --default-target-user root
 
 # 或使用守护进程模式
@@ -47,9 +49,9 @@ sudo ssh_jump_server \
   -a 8888 \
   --listen-address 0.0.0.0 \
   --cluster-listen-address 0.0.0.0 \
-  --token my-secret-token \
-  --admin-token my-admin-secret \
-  --user admin:Admin123! \
+  --token <CLUSTER_TOKEN> \
+  --admin-token <ADMIN_TOKEN> \
+  --user admin:<GENERATE_STRONG_PASSWORD> \
   --default-target-user root \
   -d
 ```
@@ -82,7 +84,7 @@ sudo ssh_jump_agent \
     -s <jump-server-ip> \
     -p 8888 \
     -i my-server \
-    -t my-secret-token
+    -t <CLUSTER_TOKEN>
 ```
 
 ## 5. 测试连接（1 分钟）

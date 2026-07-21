@@ -2,21 +2,20 @@
 
 [node:edge-gw-01]
 name = Edge Gateway 01
-public_address = 203.0.113.10
+public_address = 10.0.0.11
 ssh_port = 2222
 cluster_port = 8888
-description = US-West Public Edge
+description = Public Edge Node 01
 enabled = true
 meta.region = us-west
 meta.env = prod
 
 [node:edge-gw-02]
 name = Edge Gateway 02
-public_address = 198.51.100.20
+public_address = 10.0.0.12
 ssh_port = 2222
 cluster_port = 8888
-description = AP-South Public Edge
+description = Public Edge Node 02
 enabled = true
 meta.region = ap-south
 meta.env = prod
-

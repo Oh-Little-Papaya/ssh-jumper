@@ -1,111 +1,24 @@
-# SSH Jump Server v2 配置文件
-# 复制到 /etc/ssh_jump/config.conf 使用
-
-[ssh]
-# SSH 服务器监听地址
-listen_address = 0.0.0.0
-
-# SSH 服务器端口 (用户连接端口)
-port = 2222
-
-# 主机密钥路径 (用于 SSH 服务器身份)
-host_key_path = /etc/ssh_jump/host_key
-
-# 支持的认证方法: publickey, password (推荐使用 publickey)
-auth_methods = publickey
-
-# 是否允许 root 登录
-permit_root_login = no
-
-# 最大认证尝试次数
-max_auth_tries = 3
-
-# 空闲超时时间 (秒)
-idle_timeout = 300
-
-[cluster]
-# Agent 集群监听地址
-listen_address = 0.0.0.0
-
-# Agent 集群端口 (内网机器注册端口)
-port = 8888
-
-# Agent token 配置文件路径
-agent_token_file = /etc/ssh_jump/agent_tokens.conf
-
-# 心跳检查间隔 (秒)
-heartbeat_interval = 30
-
-# 心跳超时时间 (秒)
-heartbeat_timeout = 90
-
-# NAT 回拨端口池与重试参数
-reverse_tunnel_port_start = 38000
-reverse_tunnel_port_end = 38199
-reverse_tunnel_retries = 3
-reverse_tunnel_accept_timeout_ms = 7000
-
-# 转发工作线程数与桥接空闲超时（秒）
-forward_task_threads = 4
-bridge_idle_timeout_seconds = 300
-
-[assets]
-# 资产刷新间隔 (秒)
-refresh_interval = 30
-
-# 用户权限配置文件
-permissions_file = /etc/ssh_jump/user_permissions.conf
-
-[logging]
-# 日志级别: debug, info, warn, error
-level = info
-
-# 日志文件路径
-log_file = /var/log/ssh_jump/server.log
-
-# 审计日志路径
-audit_log = /var/log/ssh_jump/audit.log
-
-# 是否启用会话录制
-session_recording = true
-
-# 会话录制文件保存路径
-session_path = /var/log/ssh_jump/sessions/
-
-[tmux]
-# 是否启用 tmux 会话接管（断线重连）
-enabled = false
-
-# tmux 会话名前缀
-session_prefix = sj
-
-[security]
-# 是否启用命令审计
-command_audit = true
-
-# 允许的 SSH 命令 (为空表示允许所有)
-allowed_commands =
-
-# 禁止的 SSH 命令
-forbidden_commands = rm -rf, mkfs, fdisk
-
-# 是否允许端口转发
-allow_port_forwarding = false
-
-# 是否允许 SCP/SFTP
-allow_sftp = false
-
-# 每个来源 IP 每分钟允许的新连接数（防暴力探测/连接洪泛）
-max_connections_per_minute = 10
-
-# 目标资产主机密钥校验策略
-target_known_hosts_file = /var/lib/ssh_jump/target_known_hosts
-target_host_key_trust_on_first_use = true
-
-# 跳板机连接目标资产时使用的默认凭据
-default_target_user = root
-default_target_password =
-
-[management]
-# 子节点配置文件（公网管理节点的下级节点清单）
-child_nodes_file = /etc/ssh_jump/child_nodes.conf
+# SSH Jump Server v2 - 配置文件已弃用/不支持
+#
+# `ssh_jump_server` 是纯命令行参数驱动的服务，启动时不再读取任何配置文件。
+# 本文件仅作为占位/说明，不会被程序加载。
+#
+# 所有可用参数请运行：
+#   ssh_jump_server --help
+#
+# 常用命令行示例：
+#   ssh_jump_server \
+#     -p 2222 \
+#     -a 8888 \
+#     --listen-address 0.0.0.0 \
+#     --cluster-listen-address 0.0.0.0 \
+#     --token <CLUSTER_TOKEN> \
+#     --admin-token <ADMIN_TOKEN> \
+#     --user admin:<GENERATE_STRONG_PASSWORD> \
+#     --host-key-path /etc/ssh_jump/host_key \
+#     --default-target-user root
+#
+# 安全提示：
+# - <CLUSTER_TOKEN>、<ADMIN_TOKEN> 和 <GENERATE_STRONG_PASSWORD> 必须替换为强随机值。
+# - 不要在仓库、systemd 单元文件或 Docker Compose 文件中提交真实密码/token。
+# - 生产环境建议通过 systemd EnvironmentFile 或 Docker secrets 注入敏感参数。
