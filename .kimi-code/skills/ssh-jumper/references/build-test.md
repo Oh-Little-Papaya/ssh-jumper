@@ -1,0 +1,49 @@
+# 构建与测试
+
+来源:`AGENTS.md`、`CMakeLists.txt`、`docs/performance.md`。
+
+## 构建
+
+```bash
+# 基本构建(关闭 Folly,使用本地 nlohmann_json)
+cmake -B build -DENABLE_FOLLY=OFF -DBUILD_TESTING=ON \
+      -DCMAKE_PREFIX_PATH=/tmp/nlohmann-json-local/usr
+cmake --build build -j$(nproc)
+```
+
+常用选项:
+
+| 选项 | 说明 |
+|------|------|
+| `-DENABLE_FOLLY=AUTO` | 自动检测并使用 Folly(默认) |
+| `-DENABLE_FOLLY=ON/OFF` | 强制启用/禁用 Folly |
+| `-DENABLE_ASAN=ON` | 开启 AddressSanitizer |
+| `-DBUILD_TESTING=ON/OFF` | 是否构建测试(默认 ON) |
+| `-DBUILD_BENCHMARKS=ON` | 构建性能基准 |
+| `-DALLOW_FETCHCONTENT=ON/OFF` | 允许/禁止 FetchContent(默认 ON) |
+| `-DUSE_SYSTEM_LIBSSH=ON/OFF` | 优先系统 libssh(默认 ON,找不到自动回退 FetchContent) |
+
+## 依赖
+
+- CMake >= 3.16;单配置生成器缺省构建类型为 RelWithDebInfo
+- libssh >= 0.10.0;FetchContent 构建 0.11.4 并自动套用 `cmake/patches/libssh-0.11.x-bnctx-leak.patch`(OpenSSL < 3.0 路径的 BN_CTX 泄漏,上游未修)
+- OpenSSL:优先 >= 3.0;回退 1.1.1 时 configure 告警(EOL,未来移除)
+- nlohmann/json 必需;Folly 可选,仅性能路径(转发执行器),缺失回退 std 实现
+- 加固 flags(-fstack-protector-strong、-fPIE/-pie、-Wl,-z,relro,-znow、Release 下 -D_FORTIFY_SOURCE=2)只加在自有 target 上,不影响 _deps
+
+## 测试
+
+```bash
+ctest --test-dir build --output-on-failure   # 全量
+./build/ssh_jump_tests                       # 仅单元测试(Catch2)
+./build/ssh_jump_func_tests                  # 仅功能测试(真实拉起 server/agent 进程,含 TLS)
+```
+
+- 测试框架:Catch2 v2(vendored 在 `tests/catch2/`);旧 `TEST(...)` / `FUNC_TEST_WITH_TIMEOUT(...)` 宏由 `tests/test_framework.h`、`func_tests/func_test_framework.h` 转发到 Catch2
+- 功能测试环境:`func_tests/test_env.h` 自动生成带 SAN(DNS:localhost, IP:127.0.0.1)的自签证书
+- 提交前建议:`clang-tidy -p build src/*.cpp`(需 `CMAKE_EXPORT_COMPILE_COMMANDS=ON`)
+- 微基准:`tests/benchmark_forward_executor.cpp`(`-DBUILD_BENCHMARKS=ON`);Folly ON/OFF 对比用 `./docker/perf-compare.sh`
+
+## 产物
+
+`build/` 下:`ssh_jump_server`、`ssh_jump_agent`、`ssh_jump_cluster_admin_tool`、`ssh_jump_user_tool`、`ssh_jump_node_tool`、`ssh_jump_tests`、`ssh_jump_func_tests`。

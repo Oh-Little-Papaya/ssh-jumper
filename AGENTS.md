@@ -57,6 +57,7 @@ ctest --test-dir build --output-on-failure
   clang-tidy -p build src/*.cpp
   ```
 - 保持最小改动；安全相关改动需同步更新文档与测试。
+- **Skill 同步**：任何构建命令、CLI 参数、协议、架构、部署或测试流程的变化，除更新 `docs/` 外，还需同步更新项目 skill `.kimi-code/skills/ssh-jumper/`（`SKILL.md` 及 `references/` 下对应文件），保持速查信息与实现一致。
 
 ## 关键安全约定
 
