@@ -8,7 +8,7 @@
 - **构建系统**: CMake >= 3.16
 - **主要依赖**:
   - libssh >= 0.10.0（优先系统包；系统版本过低时通过 FetchContent 从源码构建）
-  - OpenSSL >= 1.1.1
+  - OpenSSL >= 3.0（推荐；1.1.1 已 EOL，仍可构建但 CMake 会告警，未来版本将移除支持）
   - nlohmann/json
   - Folly（可选，`ENABLE_FOLLY=AUTO/ON/OFF`，默认自动检测）
   - Catch2 v2（已 vendored 到 `tests/catch2/`，仅测试使用）
@@ -61,7 +61,7 @@ ctest --test-dir build --output-on-failure
 ## 关键安全约定
 
 - **Token 不得出现在命令行示例/文档中**；优先使用环境变量或文件。
-- **控制通道 TLS**: 生产环境应启用 `--cluster-tls-cert`/`--cluster-tls-key`，Agent/管理工具对应启用 `--cluster-tls`/`--tls-ca`。
+- **控制通道 TLS**: 生产环境应启用 `--cluster-tls-cert`/`--cluster-tls-key`，Agent/管理工具对应启用 `--cluster-tls`/`--tls-ca`；服务端加 `--cluster-tls-ca` 启用 mTLS 时，Agent 需 `--cluster-tls-cert`/`--cluster-tls-key`、管理工具需 `--tls-cert`/`--tls-key` 提供客户端证书。客户端按 `--server` 地址校验服务器证书主机名（支持 IP SAN），证书 SAN 必须覆盖实际连接地址。
 - **默认目标用户**: `--default-target-user` 为必填项，不再默认 `root`。
 - **文件持久化**: 配置文件/用户文件写入使用临时文件 + `chmod` + `rename` 原子写入。
 

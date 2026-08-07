@@ -222,7 +222,9 @@ sudo chown sshjump:sshjump /etc/ssh_jump/cluster_key.pem
   --cluster-tls-key /etc/ssh_jump/cluster_key.pem
 ```
 
-如需 mTLS，额外指定 `--cluster-tls-ca <ca.pem>`，并要求 Agent/管理工具提供由该 CA 签发的客户端证书。
+如需 mTLS，Server 额外指定 `--cluster-tls-ca <ca.pem>`（启用后要求客户端必须提供证书），并要求 Agent/管理工具提供由该 CA 签发的客户端证书。
+
+客户端会校验服务器证书的主机名：Agent 以 `-s/--server` 地址、管理工具以 `--server` 地址作为期望主机名（支持 DNS SAN 与 IP SAN）；主机名为 DNS 名称时同时发送 SNI。因此证书 SAN 必须覆盖客户端实际连接使用的地址（域名或 IP）。
 
 **Agent 启用 TLS：**
 
@@ -230,6 +232,16 @@ sudo chown sshjump:sshjump /etc/ssh_jump/cluster_key.pem
 /opt/ssh_jump/ssh_jump_agent \
   -s jump.example.com -p 8888 -i web-01 -t ${CLUSTER_TOKEN} -n web-01 \
   --cluster-tls --cluster-tls-ca /etc/ssh_jump/cluster_cert.pem
+```
+
+Server 启用 mTLS 时，Agent 需额外提供客户端证书/私钥：
+
+```bash
+/opt/ssh_jump/ssh_jump_agent \
+  -s jump.example.com -p 8888 -i web-01 -t ${CLUSTER_TOKEN} -n web-01 \
+  --cluster-tls --cluster-tls-ca /etc/ssh_jump/ca.pem \
+  --cluster-tls-cert /etc/ssh_jump/agent_cert.pem \
+  --cluster-tls-key /etc/ssh_jump/agent_key.pem
 ```
 
 **Admin Tool 启用 TLS：**
@@ -240,6 +252,8 @@ ssh_jump_cluster_admin_tool --list-nodes \
   --server jump.example.com --port 8888 \
   --tls-ca /etc/ssh_jump/cluster_cert.pem
 ```
+
+Server 启用 mTLS 时，管理工具需额外提供客户端证书/私钥（`--tls-cert`/`--tls-key`，需与 `--tls-ca` 一起使用）。
 
 > 注意：反向隧道数据通道当前仍使用明文 TCP + 应用层 `callbackToken` 认证；如需要全链路 TLS，建议通过 VPN/专线或额外 TLS 透传层保护。
 

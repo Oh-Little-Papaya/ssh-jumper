@@ -67,63 +67,54 @@ Agent                              Server
 
 ### 注册请求 (REGISTER)
 
-**Payload 格式：**
+自 2.0.0 起，REGISTER 必须使用应用层 `AES-256-GCM` 安全封装（密钥派生自预共享 token），字段为 camelCase。线上 Payload：
 
 ```json
 {
-  "agent_id": "web-server-01",
+  "agentId": "web-server-01",
+  "secure": {
+    "alg": "AES-256-GCM",
+    "salt": "<salt-hex>",
+    "iv": "<iv-hex>",
+    "ciphertext": "<ciphertext-hex>",
+    "tag": "<tag-hex>"
+  }
+}
+```
+
+`secure.ciphertext` 解密后的明文：
+
+```json
+{
+  "agentId": "web-server-01",
   "hostname": "Web Server 01",
-  "ip_address": "10.0.1.5",
-  "version": "2.0.0",
-  "auth_token": "<CLUSTER_TOKEN>"
+  "ipAddress": "10.0.1.5",
+  "authToken": "<CLUSTER_TOKEN>",
+  "ts": 1710000000,
+  "nonce": "random-nonce-hex",
+  "services": []
 }
 ```
 
 说明：
-- `jump-agent` 只负责资产注册与心跳，不需要通过命令行声明可暴露服务。
+- 外层 `agentId` 为明文 hint，必须与解密后明文中的 `agentId` 一致，否则拒绝注册（防止共享 token 下的身份劫持）。
+- `ts`：秒级时间戳，服务端校验时效窗口；`nonce`：随机数，服务端按 TTL 去重以防重放。
+- `jump-agent` 只负责资产注册与心跳，不需要通过命令行声明可暴露服务；`services` 通常为空数组。
 - 服务端按跳板场景默认连接目标 SSH 端口 `22`。
 
 ### 注册响应
 
-**成功响应：**
-
-```json
-{
-  "success": true,
-  "message": "Registered successfully",
-  "heartbeat_interval": 30
-}
-```
-
-**失败响应：**
-
-```json
-{
-  "success": false,
-  "message": "Invalid token"
-}
-```
+响应为非 JSON 文本：成功 `OK:Registered successfully`，失败 `ERR:<原因>`。token 可识别时响应同样使用 AES-GCM 安全封装；请求本身无法解密时返回明文 `ERR:` 文本。
 
 ### 心跳消息 (HEARTBEAT)
 
 **请求：**
 
-```json
-{
-  "agent_id": "web-server-01",
-  "timestamp": 1704067200,
-  "status": "healthy"
-}
-```
+Payload 为空（长度 0）。心跳身份由已注册的控制连接确定，无需携带任何字段。
 
 **响应：**
 
-```json
-{
-  "success": true,
-  "timestamp": 1704067200
-}
-```
+成功为 `OK:Heartbeat received`（token 已知时使用 AES-GCM 安全封装）；未注册的连接返回 `ERR:Not registered`。
 
 ### 注销消息 (UNREGISTER)
 
@@ -175,7 +166,9 @@ User <- Jump Server <- Reverse Tunnel <- Agent <- Target Service
 - `ts/nonce`：用于 Agent 侧的时效与重放保护
 - 服务端会按 `reverse_tunnel_retries` 次数重试不同端口，超时后回退直连模式
 
-## 服务器与 Agent 通信示例
+## 服务器与 Agent 通信示例（1.x 旧协议，仅供调试参考）
+
+> **注意**：以下示例为 1.x 旧版明文 JSON 协议（snake_case、无安全封装），**当前 2.0.0 服务端已拒绝此类明文注册**（要求 `secure` AES-GCM 封装）。这里仅保留用于说明二进制消息头的封装方式；实际字段格式请以上文 REGISTER/HEARTBEAT 章节为准。
 
 ### 连接建立
 
@@ -314,7 +307,7 @@ iptables -A INPUT -p tcp --dport 8888 -j DROP
 
 ### 传输加密
 
-- **Agent 控制通道基于明文 TCP**，不依赖 TLS。该通道应运行在受信任的私有网络或 VPN 中，避免直接暴露到公网。
+- **Agent 控制通道默认监听明文 TCP**；自 2.0.0 起可通过 `--cluster-tls-cert`/`--cluster-tls-key`（服务端）与 `--cluster-tls`/`--tls-ca`（Agent/管理工具）启用 TLS 1.2+ 加密，详见上文「TLS 传输层」章节。无论是否启用 TLS，该通道都应运行在受信任的私有网络或 VPN 中，避免直接暴露到公网。
 - 对于敏感消息（REGISTER、COMMAND、FORWARD_REQUEST 等），系统使用应用层 AES-GCM 加密，密钥派生自预共享 token，实现机密性与完整性保护。
 - SSH 连接使用标准 SSH 加密。
 
@@ -326,6 +319,5 @@ iptables -A INPUT -p tcp --dport 8888 -j DROP
 
 ### 防重放攻击
 
-- 心跳消息包含时间戳
-- 服务器检查消息顺序
+- REGISTER 等安全封装消息携带 `ts` 时间戳（时效窗口校验）与 `nonce`（按 TTL 去重），防止重放
 - 连接异常时立即断开
