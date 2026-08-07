@@ -138,6 +138,9 @@ public:
     
     // 获取Agent ID
     const std::string& getAgentId() const { return agentId_; }
+
+    // TLS 握手是否仍在进行中（用于握手超时清理）
+    bool isTlsHandshaking() const { return tlsHandshaking_.load(); }
     
     // 发送消息
     bool sendMessage(const AgentMessage& msg);
@@ -160,20 +163,24 @@ private:
 
     // 处理管理命令（节点 CRUD）
     void handleCommand(const std::string& payload);
-    
+
+    // 推进非阻塞 TLS 握手（仅 TLS 且握手未完成时调用）
+    // 返回 0 表示握手完成或仍需等待事件，-1 表示失败需关闭连接
+    int driveTlsHandshake();
+
     // 发送响应
     void sendResponse(bool success, const std::string& message);
     void sendSecureResponse(bool success, const std::string& message,
                             const std::string& token);
     
-    // socket fd
-    int fd_;
+    // socket fd（原子类型：close() 与事件回调可能并发读写）
+    std::atomic<int> fd_{-1};
 
     // TLS 传输层（nullptr 表示明文）
     std::unique_ptr<TlsTransport> tls_;
 
-    // 写操作在需要读事件时触发重试
-    bool retryWriteOnRead_{false};
+    // TLS 握手是否仍在进行（accept 后异步推进，完成前不解析应用层消息）
+    std::atomic<bool> tlsHandshaking_{false};
 
     // 所属管理器
     ClusterManager* manager_;
@@ -374,6 +381,9 @@ private:
 
     // 尚未完成注册的连接映射 (fd -> connection)
     std::unordered_map<int, std::shared_ptr<AgentConnection>> pendingConnections_;
+
+    // pending 连接的接入时间 (fd -> accept 时间)，用于握手/注册超时清理
+    std::unordered_map<int, std::chrono::steady_clock::time_point> pendingSince_;
     
     // Agent token映射 (agentId -> token) - 简单格式
     std::unordered_map<std::string, std::string> agentTokens_;
@@ -453,8 +463,11 @@ public:
     // 检查是否已连接
     bool isConnected() const { return connected_; }
 
-    // 启用 TLS 传输层（控制通道）
-    void setTlsOptions(bool useTls, const std::string& caFile = "");
+    // 启用 TLS 传输层（控制通道）；clientCertFile/clientKeyFile 非空时
+    // 提供客户端证书用于 mTLS（服务端启用 SSL_VERIFY_FAIL_IF_NO_PEER_CERT 时必需）
+    void setTlsOptions(bool useTls, const std::string& caFile = "",
+                       const std::string& clientCertFile = "",
+                       const std::string& clientKeyFile = "");
 
 private:
     // 工作线程函数
@@ -505,6 +518,10 @@ private:
 
     // TLS CA 文件路径
     std::string tlsCaFile_;
+
+    // mTLS 客户端证书/私钥路径（可选）
+    std::string tlsClientCertFile_;
+    std::string tlsClientKeyFile_;
 
     // 心跳间隔
     int heartbeatInterval_;

@@ -65,9 +65,12 @@ public:
      * @brief 关联到客户端 SSL 上下文与 fd
      * @param ctx  已配置好的客户端 SSL_CTX
      * @param fd   已 connect 的 socket fd
+     * @param expectedHost 期望的服务端主机名（可为 IP）；非空时启用
+     *        证书主机名校验（SSL_set1_host，支持 IP SAN），并对非 IP
+     *        字面量设置 SNI
      * @return true 成功
      */
-    bool setupClient(SSL_CTX* ctx, int fd);
+    bool setupClient(SSL_CTX* ctx, int fd, const std::string& expectedHost = "");
 
     /**
      * @brief 执行一次握手步骤（非阻塞）
@@ -136,10 +139,15 @@ std::unique_ptr<SSL_CTX, SslCtxDeleter> createServerTlsContext(
 
 /**
  * @brief 创建客户端 TLS 上下文
- * @param caPath  服务端 CA 证书路径；为空时使用系统默认证书存储
+ * @param caPath         服务端 CA 证书路径；为空时使用系统默认证书存储
+ * @param clientCertPath 客户端证书路径（PEM，可选）；与 clientKeyPath
+ *        一起提供时用于 mTLS 客户端认证
+ * @param clientKeyPath  客户端私钥路径（PEM，可选）
  */
 std::unique_ptr<SSL_CTX, SslCtxDeleter> createClientTlsContext(
-    const std::string& caPath = "");
+    const std::string& caPath = "",
+    const std::string& clientCertPath = "",
+    const std::string& clientKeyPath = "");
 
 }  // namespace sshjump
 

@@ -47,6 +47,8 @@ void printUsage(const char* program) {
               << "  -I, --ip <ip>           Local IP address to report (auto-detect if not set)\n"
               << "      --cluster-tls       Use TLS for control channel\n"
               << "      --cluster-tls-ca <path> CA certificate for verifying server (required with --cluster-tls if server uses non-system CA)\n"
+              << "      --cluster-tls-cert <path> Client certificate for mTLS (requires --cluster-tls-key)\n"
+              << "      --cluster-tls-key <path> Client private key for mTLS (requires --cluster-tls-cert)\n"
               << "  -d, --daemon            Run as daemon\n"
               << "  -v, --verbose           Verbose output\n"
               << "  -h, --help              Show this help message\n"
@@ -135,6 +137,8 @@ int main(int argc, char* argv[]) {
     std::string localIp;
     bool useClusterTls = false;
     std::string clusterTlsCaFile;
+    std::string clusterTlsCertFile;
+    std::string clusterTlsKeyFile;
     bool runAsDaemon = false;
     bool verbose = false;
     
@@ -149,6 +153,8 @@ int main(int argc, char* argv[]) {
         {"ip", required_argument, nullptr, 'I'},
         {"cluster-tls", no_argument, nullptr, 1002},
         {"cluster-tls-ca", required_argument, nullptr, 1003},
+        {"cluster-tls-cert", required_argument, nullptr, 1004},
+        {"cluster-tls-key", required_argument, nullptr, 1005},
         {"daemon", no_argument, nullptr, 'd'},
         {"verbose", no_argument, nullptr, 'v'},
         {"help", no_argument, nullptr, 'h'},
@@ -194,6 +200,12 @@ int main(int argc, char* argv[]) {
                 break;
             case 1003:
                 clusterTlsCaFile = optarg;
+                break;
+            case 1004:
+                clusterTlsCertFile = optarg;
+                break;
+            case 1005:
+                clusterTlsKeyFile = optarg;
                 break;
             case 'd':
                 runAsDaemon = true;
@@ -241,6 +253,16 @@ int main(int argc, char* argv[]) {
         printUsage(argv[0]);
         return 1;
     }
+
+    // mTLS 客户端证书与私钥必须成对提供；提供证书时隐含启用 TLS
+    if (clusterTlsCertFile.empty() != clusterTlsKeyFile.empty()) {
+        std::cerr << "Error: --cluster-tls-cert and --cluster-tls-key must be used together" << '\n';
+        return 1;
+    }
+    if (!clusterTlsCertFile.empty() && !useClusterTls) {
+        useClusterTls = true;
+        LOG_INFO("Client certificate provided, enabling control channel TLS (mTLS)");
+    }
     
     // 如果没有指定主机名，使用Agent ID
     if (hostname.empty()) {
@@ -280,7 +302,8 @@ int main(int argc, char* argv[]) {
     }
 
     if (useClusterTls) {
-        agent.setTlsOptions(true, clusterTlsCaFile);
+        agent.setTlsOptions(true, clusterTlsCaFile, clusterTlsCertFile,
+                            clusterTlsKeyFile);
     }
 
     // 注册到集群

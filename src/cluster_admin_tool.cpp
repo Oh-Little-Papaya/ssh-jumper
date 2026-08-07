@@ -59,6 +59,8 @@ void printHelp(const char* program) {
               << "  --password-file <path>   Read user password from file\n"
               << "  --public-key <key>       User public key\n"
               << "  --tls-ca <path>          Use TLS and verify server with the given CA\n"
+              << "  --tls-cert <path>        Client certificate for mTLS (requires --tls-key and --tls-ca)\n"
+              << "  --tls-key <path>         Client private key for mTLS (requires --tls-cert and --tls-ca)\n"
               << "  --clear-public-key       Clear user public key\n"
               << "  --must-change            Force password change on next login\n"
               << "  --no-must-change         Disable force password change\n"
@@ -112,7 +114,10 @@ bool recvWithTimeout(Connection& conn, uint8_t* data, size_t len, int timeoutMs)
     return true;
 }
 
-Connection connectToServer(const std::string& host, int port, const std::string& caFile) {
+Connection connectToServer(const std::string& host, int port,
+                           const std::string& caFile,
+                           const std::string& certFile,
+                           const std::string& keyFile) {
     Connection conn;
 
     struct addrinfo hints;
@@ -147,15 +152,16 @@ Connection connectToServer(const std::string& host, int port, const std::string&
     }
 
     if (!caFile.empty()) {
-        auto ctx = sshjump::createClientTlsContext(caFile);
+        auto ctx = sshjump::createClientTlsContext(caFile, certFile, keyFile);
         if (!ctx) {
             close(conn.fd);
             conn.fd = -1;
             return conn;
         }
 
+        // 传入服务器地址启用证书主机名校验（支持 IP SAN）与 SNI
         conn.tls = std::make_unique<sshjump::TlsTransport>();
-        if (!conn.tls->setupClient(ctx.get(), conn.fd) ||
+        if (!conn.tls->setupClient(ctx.get(), conn.fd, host) ||
             !conn.tls->handshake(kIoTimeoutMs)) {
             std::cerr << "TLS handshake with cluster server failed\n";
             conn.tls.reset();
@@ -243,6 +249,8 @@ int main(int argc, char* argv[]) {
     int port = kDefaultPort;
     std::string adminToken;
     std::string tlsCaFile;
+    std::string tlsCertFile;
+    std::string tlsKeyFile;
 
     std::string agentId;
     std::string ipAddress;
@@ -345,6 +353,14 @@ int main(int argc, char* argv[]) {
             tlsCaFile = argv[++i];
             continue;
         }
+        if (arg == "--tls-cert" && i + 1 < argc) {
+            tlsCertFile = argv[++i];
+            continue;
+        }
+        if (arg == "--tls-key" && i + 1 < argc) {
+            tlsKeyFile = argv[++i];
+            continue;
+        }
 
         if (arg == "--ip" && i + 1 < argc) {
             ipAddress = argv[++i];
@@ -409,6 +425,16 @@ int main(int argc, char* argv[]) {
     if (cmd.empty()) {
         std::cerr << "No command specified\n";
         printHelp(argv[0]);
+        return 1;
+    }
+
+    // mTLS 客户端证书与私钥必须成对提供，且仅在启用 TLS（--tls-ca）时有效
+    if (tlsCertFile.empty() != tlsKeyFile.empty()) {
+        std::cerr << "--tls-cert and --tls-key must be used together\n";
+        return 1;
+    }
+    if (!tlsCertFile.empty() && tlsCaFile.empty()) {
+        std::cerr << "--tls-cert/--tls-key require --tls-ca\n";
         return 1;
     }
 
@@ -519,7 +545,8 @@ int main(int argc, char* argv[]) {
         {"tag", tagHex}
     };
 
-    Connection conn = connectToServer(server, port, tlsCaFile);
+    Connection conn = connectToServer(server, port, tlsCaFile, tlsCertFile,
+                                      tlsKeyFile);
     if (conn.fd < 0) {
         std::cerr << "Failed to connect to " << server << ":" << port << "\n";
         return 1;

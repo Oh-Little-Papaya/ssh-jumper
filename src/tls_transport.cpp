@@ -7,6 +7,7 @@
 
 #include <openssl/err.h>
 
+#include <arpa/inet.h>
 #include <chrono>
 #include <cstring>
 #include <poll.h>
@@ -24,6 +25,15 @@ std::string getOpenSslErrorString() {
     char buf[256] = {0};
     ERR_error_string_n(ERR_get_error(), buf, sizeof(buf));
     return std::string(buf);
+}
+
+// 判断主机名是否为 IP 字面量（IPv4/IPv6）。
+// IP 不允许出现在 SNI 中（RFC 6066）;IP SAN 校验走 X509_VERIFY_PARAM_set1_ip_asc。
+bool isIpLiteral(const std::string& host) {
+    struct in_addr addr4;
+    struct in6_addr addr6;
+    return inet_pton(AF_INET, host.c_str(), &addr4) == 1 ||
+           inet_pton(AF_INET6, host.c_str(), &addr6) == 1;
 }
 
 bool waitForFd(int fd, short events, int timeoutMs) {  // NOLINT(bugprone-easily-swappable-parameters)
@@ -89,7 +99,8 @@ bool TlsTransport::setupServer(SSL_CTX* ctx, int fd) {
     return true;
 }
 
-bool TlsTransport::setupClient(SSL_CTX* ctx, int fd) {
+bool TlsTransport::setupClient(SSL_CTX* ctx, int fd,
+                               const std::string& expectedHost) {
     if (ctx == nullptr || fd < 0) {
         return false;
     }
@@ -98,6 +109,33 @@ bool TlsTransport::setupClient(SSL_CTX* ctx, int fd) {
     if (!ssl_) {
         LOG_ERROR("Failed to create SSL object: " + getOpenSslErrorString());
         return false;
+    }
+
+    if (!expectedHost.empty()) {
+        // 启用证书主机名校验。OpenSSL 1.1.1 的 SSL_set1_host 只匹配 DNS SAN,
+        // IP 字面量需用 X509_VERIFY_PARAM_set1_ip_asc 匹配 IP SAN。
+        if (isIpLiteral(expectedHost)) {
+            if (X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl_.get()),
+                                              expectedHost.c_str()) != 1) {
+                LOG_ERROR("Failed to set expected TLS IP: " + expectedHost +
+                          ", " + getOpenSslErrorString());
+                ssl_.reset();
+                return false;
+            }
+        } else if (SSL_set1_host(ssl_.get(), expectedHost.c_str()) != 1) {
+            LOG_ERROR("Failed to set expected TLS hostname: " + expectedHost +
+                      ", " + getOpenSslErrorString());
+            ssl_.reset();
+            return false;
+        }
+        // SNI 仅用于非 IP 字面量的主机名
+        if (!isIpLiteral(expectedHost) &&
+            SSL_set_tlsext_host_name(ssl_.get(), expectedHost.c_str()) != 1) {
+            LOG_ERROR("Failed to set TLS SNI: " + expectedHost + ", " +
+                      getOpenSslErrorString());
+            ssl_.reset();
+            return false;
+        }
     }
 
     if (SSL_set_fd(ssl_.get(), fd) != 1) {
@@ -382,7 +420,15 @@ std::unique_ptr<SSL_CTX, SslCtxDeleter> createServerTlsContext(
 }
 
 std::unique_ptr<SSL_CTX, SslCtxDeleter> createClientTlsContext(
-    const std::string& caPath) {
+    const std::string& caPath,
+    const std::string& clientCertPath,
+    const std::string& clientKeyPath) {
+    // 客户端证书与私钥必须成对提供
+    if (clientCertPath.empty() != clientKeyPath.empty()) {
+        LOG_ERROR("Client certificate and key must be provided together");
+        return nullptr;
+    }
+
     SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
     if (ctx == nullptr) {
         LOG_ERROR("Failed to create client SSL_CTX: " + getOpenSslErrorString());
@@ -401,6 +447,28 @@ std::unique_ptr<SSL_CTX, SslCtxDeleter> createClientTlsContext(
     } else {
         // 使用系统默认证书存储
         SSL_CTX_set_default_verify_paths(ctx);
+    }
+
+    // 加载 mTLS 客户端证书（服务端要求客户端证书时使用）
+    if (!clientCertPath.empty()) {
+        if (SSL_CTX_use_certificate_chain_file(ctx, clientCertPath.c_str()) != 1) {
+            LOG_ERROR("Failed to load client certificate: " + clientCertPath +
+                      ", " + getOpenSslErrorString());
+            SSL_CTX_free(ctx);
+            return nullptr;
+        }
+        if (SSL_CTX_use_PrivateKey_file(ctx, clientKeyPath.c_str(),
+                                        SSL_FILETYPE_PEM) != 1) {
+            LOG_ERROR("Failed to load client private key: " + clientKeyPath +
+                      ", " + getOpenSslErrorString());
+            SSL_CTX_free(ctx);
+            return nullptr;
+        }
+        if (SSL_CTX_check_private_key(ctx) != 1) {
+            LOG_ERROR("Client private key does not match certificate");
+            SSL_CTX_free(ctx);
+            return nullptr;
+        }
     }
 
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);

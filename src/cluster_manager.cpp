@@ -47,6 +47,8 @@ constexpr int kSecureMessageClockSkewSeconds = 300;
 constexpr int kSecureNonceTtlSeconds = 600;
 constexpr int kCallbackAuthTimeoutMs = 3000;
 constexpr int kBridgePollIntervalMs = 1000;
+constexpr int kTlsHandshakeTimeoutSeconds = 10;
+constexpr int kPendingRegisterTimeoutSeconds = 60;
 constexpr uint32_t kMaxAgentMessageSize = 10 * 1024 * 1024;
 constexpr uint32_t kMaxCallbackAuthFrameSize = 4096;
 std::atomic<int> gForwardTaskThreads{kDefaultForwardTaskThreads};
@@ -184,7 +186,9 @@ int createTcpListener(const std::string& bindHost, int bindPort,
       continue;
     }
 
-    if (listen(listenFd, 1) != 0) {
+    // backlog=4：反向隧道在认证超时窗口内循环 accept，
+    // 需要容忍少量抢占/并发连接排队。
+    if (listen(listenFd, 4) != 0) {
       closeSocket(listenFd);
       continue;
     }
@@ -527,13 +531,18 @@ void bridgeSocketPair(int leftFd, int rightFd) {
       std::chrono::seconds(std::max(1, gBridgeIdleTimeoutSeconds.load()));
   auto lastDataAt = std::chrono::steady_clock::now();
 
-  while (true) {
+  // 半关闭状态：一侧 EOF 后向对端 shutdown(SHUT_WR) 传播，
+  // 继续转发另一方向直至其也 EOF，避免截断在途数据。
+  bool leftEof = false;
+  bool rightEof = false;
+
+  while (!leftEof || !rightEof) {
     struct pollfd pfds[2];
     pfds[0].fd = leftFd;
-    pfds[0].events = POLLIN;
+    pfds[0].events = leftEof ? 0 : POLLIN;
     pfds[0].revents = 0;
     pfds[1].fd = rightFd;
-    pfds[1].events = POLLIN;
+    pfds[1].events = rightEof ? 0 : POLLIN;
     pfds[1].revents = 0;
 
     const int ret = poll(pfds, 2, kBridgePollIntervalMs);
@@ -554,33 +563,51 @@ void bridgeSocketPair(int leftFd, int rightFd) {
       continue;
     }
 
-    if ((pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+    // 硬错误（未 EOF 一侧）：直接结束整个桥接
+    if (!leftEof && (pfds[0].revents & (POLLERR | POLLNVAL)) != 0) {
       break;
     }
-    if ((pfds[1].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+    if (!rightEof && (pfds[1].revents & (POLLERR | POLLNVAL)) != 0) {
       break;
     }
 
     bool dataFlowed = false;
 
-    if ((pfds[0].revents & POLLIN) != 0) {
+    // POLLHUP 可能伴随未读完的数据，因此与 POLLIN 一样先 recv 再判 EOF
+    if (!leftEof && (pfds[0].revents & (POLLIN | POLLHUP)) != 0) {
       const ssize_t n = recv(leftFd, buffer, sizeof(buffer), 0);
-      if (n <= 0 ||
-          !sendAllWithTimeout(rightFd, reinterpret_cast<const uint8_t*>(buffer),
-                              static_cast<size_t>(n), kSendTimeoutMs)) {
+      if (n > 0) {
+        if (!sendAllWithTimeout(rightFd,
+                                reinterpret_cast<const uint8_t*>(buffer),
+                                static_cast<size_t>(n), kSendTimeoutMs)) {
+          break;
+        }
+        dataFlowed = true;
+      } else if (n == 0) {
+        // 左侧 EOF：向右侧传播半关闭，右侧数据仍继续转发
+        leftEof = true;
+        shutdown(rightFd, SHUT_WR);
+      } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
         break;
       }
-      dataFlowed = true;
     }
 
-    if ((pfds[1].revents & POLLIN) != 0) {
+    if (!rightEof && (pfds[1].revents & (POLLIN | POLLHUP)) != 0) {
       const ssize_t n = recv(rightFd, buffer, sizeof(buffer), 0);
-      if (n <= 0 ||
-          !sendAllWithTimeout(leftFd, reinterpret_cast<const uint8_t*>(buffer),
-                              static_cast<size_t>(n), kSendTimeoutMs)) {
+      if (n > 0) {
+        if (!sendAllWithTimeout(leftFd,
+                                reinterpret_cast<const uint8_t*>(buffer),
+                                static_cast<size_t>(n), kSendTimeoutMs)) {
+          break;
+        }
+        dataFlowed = true;
+      } else if (n == 0) {
+        // 右侧 EOF：向左侧传播半关闭，左侧数据仍继续转发
+        rightEof = true;
+        shutdown(leftFd, SHUT_WR);
+      } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
         break;
       }
-      dataFlowed = true;
     }
 
     if (dataFlowed) {
@@ -591,25 +618,44 @@ void bridgeSocketPair(int leftFd, int rightFd) {
 
 void submitForwardTask(std::function<void()> task) {
 #ifdef SSHJUMP_USE_FOLLY
-  static std::shared_ptr<folly::CPUThreadPoolExecutor> executor = []() {
+  // 惰性创建/重建 executor：setForwardRuntimeOptions 修改线程数后，
+  // 下一个任务会按当前配置重建（旧 executor 随引用释放而析构）。
+  static std::mutex executorMutex;
+  static std::shared_ptr<folly::CPUThreadPoolExecutor> executor;
+  static int executorThreads = 0;
+  std::shared_ptr<folly::CPUThreadPoolExecutor> ex;
+  {
+    std::lock_guard<std::mutex> lock(executorMutex);
     const int threadCount = std::max(1, gForwardTaskThreads.load());
-    auto ex = std::make_shared<folly::CPUThreadPoolExecutor>(threadCount);
-    LOG_INFO(
-        "Forward task executor initialized with Folly CPUThreadPoolExecutor, "
-        "threads=" + std::to_string(threadCount));
-    return ex;
-  }();
-  executor->add(std::move(task));
+    if (!executor || executorThreads != threadCount) {
+      executor = std::make_shared<folly::CPUThreadPoolExecutor>(threadCount);
+      executorThreads = threadCount;
+      LOG_INFO(
+          "Forward task executor initialized with Folly CPUThreadPoolExecutor, "
+          "threads=" + std::to_string(threadCount));
+    }
+    ex = executor;
+  }
+  ex->add(std::move(task));
 #else
-  static std::shared_ptr<ThreadPool> executor = []() {
+  static std::mutex executorMutex;
+  static std::shared_ptr<ThreadPool> executor;
+  static int executorThreads = 0;
+  std::shared_ptr<ThreadPool> ex;
+  {
+    std::lock_guard<std::mutex> lock(executorMutex);
     const int threadCount = std::max(1, gForwardTaskThreads.load());
-    auto ex = std::make_shared<ThreadPool>(threadCount);
-    ex->start();
-    LOG_INFO("Forward task executor initialized with internal ThreadPool, "
-             "threads=" + std::to_string(threadCount));
-    return ex;
-  }();
-  executor->submit(std::move(task));
+    if (!executor || executorThreads != threadCount) {
+      auto pool = std::make_shared<ThreadPool>(threadCount);
+      pool->start();
+      executor = std::move(pool);
+      executorThreads = threadCount;
+      LOG_INFO("Forward task executor initialized with internal ThreadPool, "
+               "threads=" + std::to_string(threadCount));
+    }
+    ex = executor;
+  }
+  ex->submit(std::move(task));
 #endif
 }
 
@@ -651,7 +697,10 @@ bool AgentMessage::deserialize(const uint8_t* data, size_t len,
   }
 
   // Magic
-  msg.magic = (data[0] << 24) | (data[1] << 16) | (data[2] << 8) | data[3];
+  msg.magic = (static_cast<uint32_t>(data[0]) << 24) |
+              (static_cast<uint32_t>(data[1]) << 16) |
+              (static_cast<uint32_t>(data[2]) << 8) |
+              static_cast<uint32_t>(data[3]);
   if (msg.magic != MAGIC_NUMBER) {
     return false;
   }
@@ -660,7 +709,10 @@ bool AgentMessage::deserialize(const uint8_t* data, size_t len,
   msg.type = static_cast<AgentMessageType>(data[4]);
 
   // Length
-  msg.length = (data[5] << 24) | (data[6] << 16) | (data[7] << 8) | data[8];
+  msg.length = (static_cast<uint32_t>(data[5]) << 24) |
+               (static_cast<uint32_t>(data[6]) << 16) |
+               (static_cast<uint32_t>(data[7]) << 8) |
+               static_cast<uint32_t>(data[8]);
 
   if (len < 9 + msg.length) {
     return false;
@@ -690,6 +742,7 @@ AgentConnection::AgentConnection(int fd, ClusterManager* manager,
                                  std::unique_ptr<TlsTransport> tls)
     : fd_(fd)
     , tls_(std::move(tls))
+    , tlsHandshaking_(tls_ != nullptr)
     , manager_(manager) {}
 
 AgentConnection::~AgentConnection() { close(); }
@@ -699,7 +752,60 @@ bool AgentConnection::initialize() const {
   return true;
 }
 
+int AgentConnection::driveTlsHandshake() {
+  bool needModifyEvents = false;
+  bool enabledSnapshot = false;
+  int fdSnapshot = -1;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    fdSnapshot = fd_;
+    if (fdSnapshot < 0 || !tls_) {
+      return -1;
+    }
+
+    const auto result = tls_->handshake();
+    if (result == TlsTransport::HandshakeResult::Error) {
+      LOG_WARN("TLS handshake failed on fd " + std::to_string(fdSnapshot));
+      return -1;
+    }
+
+    if (result == TlsTransport::HandshakeResult::Complete) {
+      tlsHandshaking_ = false;
+      LOG_INFO("TLS handshake completed on fd " + std::to_string(fdSnapshot));
+      // 握手完成后恢复纯读事件订阅（写缓冲此时为空）
+      if (writeEventEnabled_) {
+        writeEventEnabled_ = false;
+        needModifyEvents = true;
+        enabledSnapshot = false;
+      }
+    } else {
+      // WantRead 只需读事件；WantWrite 需额外订阅写事件
+      const bool needWrite = (result == TlsTransport::HandshakeResult::WantWrite);
+      if (writeEventEnabled_ != needWrite) {
+        writeEventEnabled_ = needWrite;
+        needModifyEvents = true;
+        enabledSnapshot = needWrite;
+      }
+    }
+  }
+
+  if (needModifyEvents && manager_ != nullptr) {
+    manager_->setConnectionWriteInterest(fdSnapshot, enabledSnapshot);
+  }
+  return 0;
+}
+
 int AgentConnection::onRead() {
+  // TLS 握手未完成时先推进握手（非阻塞，避免阻塞事件循环线程）
+  if (tlsHandshaking_) {
+    if (driveTlsHandshake() < 0) {
+      return -1;
+    }
+    if (tlsHandshaking_) {
+      return 0;
+    }
+  }
+
   bool retryWrite = false;
 
   // 读取数据阶段加锁，防止 close() 并发关闭 fd/tls_；
@@ -772,15 +878,19 @@ int AgentConnection::onRead() {
   while (readBuffer_.readableBytes() >= 9) {
     const auto* data =
         reinterpret_cast<const uint8_t*>(readBuffer_.readableData());
-    const uint32_t magic =
-        (data[0] << 24) | (data[1] << 16) | (data[2] << 8) | data[3];
+    const uint32_t magic = (static_cast<uint32_t>(data[0]) << 24) |
+                           (static_cast<uint32_t>(data[1]) << 16) |
+                           (static_cast<uint32_t>(data[2]) << 8) |
+                           static_cast<uint32_t>(data[3]);
     if (magic != MAGIC_NUMBER) {
       LOG_WARN("Invalid agent message magic on fd " + std::to_string(fd_));
       return -1;
     }
 
-    const uint32_t payloadLen =
-        (data[5] << 24) | (data[6] << 16) | (data[7] << 8) | data[8];
+    const uint32_t payloadLen = (static_cast<uint32_t>(data[5]) << 24) |
+                                (static_cast<uint32_t>(data[6]) << 16) |
+                                (static_cast<uint32_t>(data[7]) << 8) |
+                                static_cast<uint32_t>(data[8]);
     if (payloadLen > kMaxAgentMessageSize) {
       LOG_WARN("Agent message too large on fd " + std::to_string(fd_) +
                ", len=" + std::to_string(payloadLen));
@@ -811,8 +921,19 @@ int AgentConnection::onRead() {
 }
 
 int AgentConnection::onWrite() {
+  // TLS 握手未完成时先推进握手
+  if (tlsHandshaking_) {
+    if (driveTlsHandshake() < 0) {
+      return -1;
+    }
+    if (tlsHandshaking_) {
+      return 0;
+    }
+  }
+
   bool needEnableWrite = false;
   bool needModifyEvents = false;
+  int fdSnapshot = -1;
 
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -820,7 +941,7 @@ int AgentConnection::onWrite() {
     if (fd_ < 0) {
       return -1;
     }
-
+    fdSnapshot = fd_;
     if (tls_) {
       while (writeBuffer_.readableBytes() > 0) {
         TlsTransport::IoResult result;
@@ -874,7 +995,7 @@ int AgentConnection::onWrite() {
   }
 
   if (needModifyEvents && manager_ != nullptr) {
-    manager_->setConnectionWriteInterest(fd_, needEnableWrite);
+    manager_->setConnectionWriteInterest(fdSnapshot, needEnableWrite);
   }
 
   return 0;
@@ -1395,6 +1516,7 @@ void AgentConnection::sendResponse(bool success, const std::string& message) {
   auto data = msg.serialize();
   bool needEnableWrite = false;
   bool needModifyEvents = false;
+  int fdSnapshot = -1;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     writeBuffer_.append(reinterpret_cast<const char*>(data.data()),
@@ -1404,10 +1526,11 @@ void AgentConnection::sendResponse(bool success, const std::string& message) {
       writeEventEnabled_ = needEnableWrite;
       needModifyEvents = true;
     }
+    fdSnapshot = fd_;
   }
 
   if (needModifyEvents && manager_ != nullptr) {
-    manager_->setConnectionWriteInterest(fd_, needEnableWrite);
+    manager_->setConnectionWriteInterest(fdSnapshot, needEnableWrite);
   }
 
   // 立即尝试写入，降低响应延迟
@@ -1433,6 +1556,7 @@ void AgentConnection::sendSecureResponse(bool success,
   auto data = msg.serialize();
   bool needEnableWrite = false;
   bool needModifyEvents = false;
+  int fdSnapshot = -1;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     writeBuffer_.append(reinterpret_cast<const char*>(data.data()),
@@ -1442,10 +1566,11 @@ void AgentConnection::sendSecureResponse(bool success,
       writeEventEnabled_ = needEnableWrite;
       needModifyEvents = true;
     }
+    fdSnapshot = fd_;
   }
 
   if (needModifyEvents && manager_ != nullptr) {
-    manager_->setConnectionWriteInterest(fd_, needEnableWrite);
+    manager_->setConnectionWriteInterest(fdSnapshot, needEnableWrite);
   }
 
   // 立即尝试写入，降低响应延迟
@@ -1732,6 +1857,7 @@ void ClusterManager::stop() {
       }
     }
     pendingConnections_.clear();
+    pendingSince_.clear();
     agentConnections_.clear();
     hostnameToAgentId_.clear();
     agents_.clear();
@@ -1819,6 +1945,7 @@ bool ClusterManager::registerAgent(const AgentInfo& info, int controlFd) {
     if (existingIt->second->controlFd >= 0 &&
         existingIt->second->controlFd != controlFd) {
       pendingConnections_.erase(existingIt->second->controlFd);
+      pendingSince_.erase(existingIt->second->controlFd);
       LOG_WARN("Agent " + info.agentId +
                " re-registered with new control connection, old fd=" +
                std::to_string(existingIt->second->controlFd) +
@@ -1843,6 +1970,7 @@ bool ClusterManager::registerAgent(const AgentInfo& info, int controlFd) {
     if (pendingIt != pendingConnections_.end()) {
       agentConnections_[info.agentId] = pendingIt->second;
       pendingConnections_.erase(pendingIt);
+      pendingSince_.erase(controlFd);
     }
   }
 
@@ -1874,6 +2002,7 @@ void ClusterManager::unregisterAgentByConnection(const std::string& agentId,
 
   if (it->second->controlFd >= 0) {
     pendingConnections_.erase(it->second->controlFd);
+    pendingSince_.erase(it->second->controlFd);
   }
   agentConnections_.erase(agentId);
   it->second->isOnline = false;
@@ -2216,6 +2345,7 @@ bool ClusterManager::deleteConfiguredAgent(const std::string& agentId) {
         hostnameToAgentId_.erase(agentIt->second->hostname);
         if (agentIt->second->controlFd >= 0) {
           pendingConnections_.erase(agentIt->second->controlFd);
+          pendingSince_.erase(agentIt->second->controlFd);
         }
       }
       agents_.erase(agentIt);
@@ -2253,14 +2383,16 @@ int ClusterManager::establishForwardConnection(const std::string& agentId,
 
   // 优先使用 Agent 回拨通道（适配 NAT 后主机）
   if (controlConn) {
-    std::string connectBackHost = getSocketLocalIp(controlConn->getFd());
+    // 快照控制连接 fd：并发 close 后 getFd() 返回 -1，
+    // getSocketLocalIp/getSocketPeerIp 对 -1 返回空串，自动回退直连。
+    const int controlFd = controlConn->getFd();
+    std::string connectBackHost = getSocketLocalIp(controlFd);
     if (isWildcardAddress(connectBackHost) && !isWildcardAddress(listenAddr_)) {
       connectBackHost = listenAddr_;
     }
 
     // Agent 控制连接的对端 IP，用于校验回拨连接确实来自该 Agent。
-    const std::string expectedPeerIp =
-        getSocketPeerIp(controlConn->getFd());
+    const std::string expectedPeerIp = getSocketPeerIp(controlFd);
 
     // 若无法确定非通配的回拨地址，则跳过反向隧道：
     // (1) Agent 无法连接到 0.0.0.0；
@@ -2360,86 +2492,128 @@ int ClusterManager::establishForwardConnection(const std::string& agentId,
         continue;
       }
 
-      struct pollfd pfd{listenFd, POLLIN, 0};
-      const int pollRet = poll(&pfd, 1, reverseTunnelAcceptTimeoutMs_);
-      if (pollRet > 0 && (pfd.revents & POLLIN) != 0) {
+      // 在认证超时窗口内循环 accept：跳过/关闭 token 校验失败的连接，
+      // 直到拿到合法回拨连接或超时，避免被抢占连接直接浪费一次尝试。
+      const auto acceptDeadline =
+          std::chrono::steady_clock::now() +
+          std::chrono::milliseconds(reverseTunnelAcceptTimeoutMs_);
+      int tunnelFd = -1;
+      std::string tunnelPeerIp;
+
+      while (tunnelFd < 0) {
+        const auto now = std::chrono::steady_clock::now();
+        const int remainingMs = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                acceptDeadline - now)
+                .count());
+        if (remainingMs <= 0) {
+          lastReverseFailure = "accept_timeout";
+          LOG_WARN("Reverse tunnel attempt " + std::to_string(attempt) + "/" +
+                   std::to_string(maxAttempts) + " timed out for agent " +
+                   agentId + ", requestId=" + requestId + ", callbackPort=" +
+                   std::to_string(connectBackPort) + ", timeoutMs=" +
+                   std::to_string(reverseTunnelAcceptTimeoutMs_));
+          break;
+        }
+
+        struct pollfd pfd{listenFd, POLLIN, 0};
+        const int pollRet = poll(&pfd, 1, remainingMs);
+        if (pollRet == 0) {
+          lastReverseFailure = "accept_timeout";
+          LOG_WARN("Reverse tunnel attempt " + std::to_string(attempt) + "/" +
+                   std::to_string(maxAttempts) + " timed out for agent " +
+                   agentId + ", requestId=" + requestId + ", callbackPort=" +
+                   std::to_string(connectBackPort) + ", timeoutMs=" +
+                   std::to_string(reverseTunnelAcceptTimeoutMs_));
+          break;
+        }
+        if (pollRet < 0) {
+          if (errno == EINTR) {
+            continue;
+          }
+          lastReverseFailure = "accept_poll_failed";
+          LOG_WARN("Reverse tunnel attempt " + std::to_string(attempt) + "/" +
+                   std::to_string(maxAttempts) + " poll failed for agent " +
+                   agentId + ", requestId=" + requestId +
+                   ", callbackPort=" + std::to_string(connectBackPort) +
+                   ", error=" + std::string(strerror(errno)));
+          break;
+        }
+        if ((pfd.revents & POLLIN) == 0) {
+          continue;
+        }
+
         // 捕获对端地址，校验确实来自该 Agent 控制连接的对端 IP，
         // 防止攻击者抢连回调端口劫持隧道。
         struct sockaddr_storage tunnelPeer;
         socklen_t tunnelPeerLen = sizeof(tunnelPeer);
         memset(&tunnelPeer, 0, sizeof(tunnelPeer));
-        int tunnelFd =
+        int candidateFd =
             accept4(listenFd, reinterpret_cast<struct sockaddr*>(&tunnelPeer),
                     &tunnelPeerLen, SOCK_CLOEXEC);
-        if (tunnelFd >= 0) {
-          const std::string actualPeerIp = sockaddrToIp(
-              reinterpret_cast<struct sockaddr*>(&tunnelPeer));
-          setNonBlocking(tunnelFd);
-          if (!expectedPeerIp.empty() && !actualPeerIp.empty() &&
-              actualPeerIp != expectedPeerIp) {
-            LOG_WARN("Reverse tunnel peer IP mismatch for agent " + agentId +
-                     ", requestId=" + requestId + ", callbackPeer=" +
-                     actualPeerIp + ", controlPeer=" + expectedPeerIp +
-                     "; falling back to callback token validation");
-          }
-
-          nlohmann::json callbackAuth;
-          if (!receiveFramedJson(tunnelFd, kCallbackAuthTimeoutMs,
-                                 callbackAuth)) {
-            LOG_ERROR("Reverse tunnel rejected: missing callback auth frame "
-                      "for agent " +
-                      agentId + ", requestId=" + requestId);
-            closeSocket(tunnelFd);
-            closeSocket(listenFd);
-            lastReverseFailure = "callback_auth_missing";
+        if (candidateFd < 0) {
+          if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
             continue;
           }
-
-          const std::string authRequestId =
-              trimString(callbackAuth.value("requestId", ""));
-          const std::string authCallbackToken =
-              trimString(callbackAuth.value("callbackToken", ""));
-          if (!timingSafeEqual(authRequestId, requestId) ||
-              !timingSafeEqual(authCallbackToken, callbackToken)) {
-            LOG_ERROR("Reverse tunnel rejected: invalid callback auth for "
-                      "agent " +
-                      agentId + ", requestId=" + requestId);
-            closeSocket(tunnelFd);
-            closeSocket(listenFd);
-            lastReverseFailure = "callback_auth_invalid";
-            continue;
-          }
-
-          setTcpNoDelay(tunnelFd);
-          closeSocket(listenFd);
-          LOG_INFO("Reverse tunnel established for agent " + agentId +
-                   ", requestId=" + requestId +
-                   ", attempt=" + std::to_string(attempt) +
+          lastReverseFailure = "accept_failed";
+          LOG_WARN("Reverse tunnel attempt " + std::to_string(attempt) + "/" +
+                   std::to_string(maxAttempts) + " accept failed for agent " +
+                   agentId + ", requestId=" + requestId +
                    ", callbackPort=" + std::to_string(connectBackPort) +
-                   ", targetPort=" + std::to_string(targetPort) +
-                   ", peer=" + actualPeerIp);
-          return tunnelFd;
+                   ", error=" + std::string(strerror(errno)));
+          break;
         }
-        lastReverseFailure = "accept_failed";
-        LOG_WARN("Reverse tunnel attempt " + std::to_string(attempt) + "/" +
-                 std::to_string(maxAttempts) + " accept failed for agent " +
-                 agentId + ", requestId=" + requestId +
+
+        const std::string actualPeerIp = sockaddrToIp(
+            reinterpret_cast<struct sockaddr*>(&tunnelPeer));
+        setNonBlocking(candidateFd);
+        if (!expectedPeerIp.empty() && !actualPeerIp.empty() &&
+            actualPeerIp != expectedPeerIp) {
+          LOG_WARN("Reverse tunnel peer IP mismatch for agent " + agentId +
+                   ", requestId=" + requestId + ", callbackPeer=" +
+                   actualPeerIp + ", controlPeer=" + expectedPeerIp +
+                   "; falling back to callback token validation");
+        }
+
+        nlohmann::json callbackAuth;
+        if (!receiveFramedJson(candidateFd, kCallbackAuthTimeoutMs,
+                               callbackAuth)) {
+          LOG_ERROR("Reverse tunnel rejected: missing callback auth frame "
+                    "for agent " +
+                    agentId + ", requestId=" + requestId);
+          closeSocket(candidateFd);
+          lastReverseFailure = "callback_auth_missing";
+          continue;
+        }
+
+        const std::string authRequestId =
+            trimString(callbackAuth.value("requestId", ""));
+        const std::string authCallbackToken =
+            trimString(callbackAuth.value("callbackToken", ""));
+        if (!timingSafeEqual(authRequestId, requestId) ||
+            !timingSafeEqual(authCallbackToken, callbackToken)) {
+          LOG_ERROR("Reverse tunnel rejected: invalid callback auth for "
+                    "agent " +
+                    agentId + ", requestId=" + requestId);
+          closeSocket(candidateFd);
+          lastReverseFailure = "callback_auth_invalid";
+          continue;
+        }
+
+        tunnelFd = candidateFd;
+        tunnelPeerIp = actualPeerIp;
+      }
+
+      if (tunnelFd >= 0) {
+        setTcpNoDelay(tunnelFd);
+        closeSocket(listenFd);
+        LOG_INFO("Reverse tunnel established for agent " + agentId +
+                 ", requestId=" + requestId +
+                 ", attempt=" + std::to_string(attempt) +
                  ", callbackPort=" + std::to_string(connectBackPort) +
-                 ", error=" + std::string(strerror(errno)));
-      } else if (pollRet == 0) {
-        lastReverseFailure = "accept_timeout";
-        LOG_WARN("Reverse tunnel attempt " + std::to_string(attempt) + "/" +
-                 std::to_string(maxAttempts) + " timed out for agent " +
-                 agentId + ", requestId=" + requestId + ", callbackPort=" +
-                 std::to_string(connectBackPort) + ", timeoutMs=" +
-                 std::to_string(reverseTunnelAcceptTimeoutMs_));
-      } else {
-        lastReverseFailure = "accept_poll_failed";
-        LOG_WARN("Reverse tunnel attempt " + std::to_string(attempt) + "/" +
-                 std::to_string(maxAttempts) + " poll failed for agent " +
-                 agentId + ", requestId=" + requestId +
-                 ", callbackPort=" + std::to_string(connectBackPort) +
-                 ", error=" + std::string(strerror(errno)));
+                 ", targetPort=" + std::to_string(targetPort) +
+                 ", peer=" + tunnelPeerIp);
+        return tunnelFd;
       }
 
       closeSocket(listenFd);
@@ -2510,17 +2684,14 @@ void ClusterManager::acceptConnection() {
       break;
     }
 
+    // TLS 握手不在事件循环线程内阻塞执行：连接先进入“握手中”状态，
+    // 由 AgentConnection::onRead/onWrite 通过非阻塞 handshake() 推进，
+    // 超时连接由 checkAgentHealth 定期清理。
     std::unique_ptr<TlsTransport> tls;
     if (tlsCtx_) {
       tls = std::make_unique<TlsTransport>();
       if (!tls->setupServer(tlsCtx_.get(), clientFd)) {
         LOG_ERROR("Failed to setup TLS for incoming agent connection");
-        closeSocket(clientFd);
-        continue;
-      }
-      if (!tls->handshake(kDefaultTunnelAcceptTimeoutMs)) {
-        LOG_ERROR("TLS handshake failed for incoming agent connection");
-        tls->shutdown();
         closeSocket(clientFd);
         continue;
       }
@@ -2556,6 +2727,7 @@ void ClusterManager::acceptConnection() {
         continue;
       }
       pendingConnections_[clientFd] = conn;
+      pendingSince_[clientFd] = std::chrono::steady_clock::now();
     }
 
     LOG_INFO("New agent connection accepted");
@@ -2573,6 +2745,7 @@ void ClusterManager::removeConnectionByFd(int fd) {
 
   std::lock_guard<std::mutex> lock(mutex_);
   pendingConnections_.erase(fd);
+  pendingSince_.erase(fd);
   for (auto it = agentConnections_.begin(); it != agentConnections_.end();) {
     if (!it->second || it->second->getFd() == fd) {
       it = agentConnections_.erase(it);
@@ -2585,6 +2758,24 @@ void ClusterManager::removeConnectionByFd(int fd) {
 void ClusterManager::setConnectionWriteInterest(int fd, bool enabled) {
   if (!eventLoop_ || fd < 0) {
     return;
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    // 修改 epoll 订阅前校验 fd 仍属于活跃连接，避免并发 close 后
+    // epoll 操作作用到已被系统复用的 fd 上。
+    bool known = pendingConnections_.find(fd) != pendingConnections_.end();
+    if (!known) {
+      for (const auto& pair : agentConnections_) {
+        if (pair.second && pair.second->getFd() == fd) {
+          known = true;
+          break;
+        }
+      }
+    }
+    if (!known) {
+      return;
+    }
   }
 
   EventType events = EventType::READ | EventType::ERROR | EventType::HUP;
@@ -2791,6 +2982,7 @@ void ClusterManager::checkAgentHealth() {
       if (it != agents_.end() && it->second) {
         if (it->second->controlFd >= 0) {
           pendingConnections_.erase(it->second->controlFd);
+          pendingSince_.erase(it->second->controlFd);
         }
         hostnameToAgentId_.erase(it->second->hostname);
       }
@@ -2801,6 +2993,36 @@ void ClusterManager::checkAgentHealth() {
       agentConnections_.erase(agentId);
       agents_.erase(agentId);
       LOG_INFO("Agent removed due to timeout: " + agentId);
+    }
+
+    // 清理超时未完成 TLS 握手/注册的 pending 连接：
+    // 握手中连接 10s 未完成视为异常，未注册连接 60s 未注册视为异常，
+    // 防止慢速/停滞连接耗尽 fd（未认证 DoS 面）。
+    std::vector<int> stalePendingFds;
+    for (const auto& pair : pendingConnections_) {
+      auto sinceIt = pendingSince_.find(pair.first);
+      const auto since =
+          (sinceIt != pendingSince_.end()) ? sinceIt->second : now;
+      const auto ageSeconds = std::chrono::duration_cast<std::chrono::seconds>(
+                                  now - since)
+                                  .count();
+      const bool handshaking =
+          pair.second && pair.second->isTlsHandshaking();
+      if ((handshaking && ageSeconds > kTlsHandshakeTimeoutSeconds) ||
+          ageSeconds > kPendingRegisterTimeoutSeconds) {
+        LOG_WARN(std::string("Closing stale pending connection, fd=") +
+                 std::to_string(pair.first) +
+                 ", handshaking=" + (handshaking ? "true" : "false") +
+                 ", ageSeconds=" + std::to_string(ageSeconds));
+        stalePendingFds.push_back(pair.first);
+        if (pair.second) {
+          connectionsToClose.push_back(pair.second);
+        }
+      }
+    }
+    for (const int fd : stalePendingFds) {
+      pendingConnections_.erase(fd);
+      pendingSince_.erase(fd);
     }
   }
 
@@ -2824,9 +3046,13 @@ ClusterAgentClient::ClusterAgentClient()
 
 ClusterAgentClient::~ClusterAgentClient() { stop(); }
 
-void ClusterAgentClient::setTlsOptions(bool useTls, const std::string& caFile) {
+void ClusterAgentClient::setTlsOptions(bool useTls, const std::string& caFile,
+                                       const std::string& clientCertFile,
+                                       const std::string& clientKeyFile) {
   useTls_ = useTls;
   tlsCaFile_ = caFile;
+  tlsClientCertFile_ = clientCertFile;
+  tlsClientKeyFile_ = clientKeyFile;
 }
 
 bool ClusterAgentClient::initialize(const std::string& serverAddr,
@@ -3267,7 +3493,8 @@ bool ClusterAgentClient::connectToServer() {
     // TLS 使用非阻塞 fd，配合 poll 完成握手与后续读写
     setNonBlocking(sockFd_);
 
-    auto ctx = createClientTlsContext(tlsCaFile_);
+    auto ctx = createClientTlsContext(tlsCaFile_, tlsClientCertFile_,
+                                      tlsClientKeyFile_);
     if (!ctx) {
       LOG_ERROR("Failed to create TLS context for cluster connection");
       closeSocket(sockFd_);
@@ -3275,8 +3502,9 @@ bool ClusterAgentClient::connectToServer() {
       return false;
     }
 
+    // 传入服务器地址启用证书主机名校验（支持 IP SAN）与 SNI
     tls_ = std::make_unique<TlsTransport>();
-    if (!tls_->setupClient(ctx.get(), sockFd_)) {
+    if (!tls_->setupClient(ctx.get(), sockFd_, serverAddr_)) {
       LOG_ERROR("Failed to setup TLS for cluster connection");
       tls_.reset();
       closeSocket(sockFd_);
@@ -3343,6 +3571,11 @@ bool ClusterAgentClient::sendMessage(const AgentMessage& msg) {
 }
 
 bool ClusterAgentClient::receiveMessage(AgentMessage& msg) {
+  // 与 sendMessage/registerToCluster 共用递归锁：worker 线程与主线程
+  // 重连路径不得并发 recv 同一 socket/SSL 对象。锁在整个读消息期间
+  // 持有，保证读到的是完整的一条消息。
+  std::lock_guard<std::recursive_mutex> lock(mutex_);
+
   if (!connected_ || sockFd_ < 0) {
     return false;
   }
@@ -3374,23 +3607,30 @@ bool ClusterAgentClient::receiveMessage(AgentMessage& msg) {
       }
 
       ssize_t n = recv(sockFd_, header + totalRead, 9 - totalRead, 0);
-      if (n <= 0) {
-        if (n == 0) {
-          LOG_WARN("Connection closed by server");
-        } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
-          LOG_ERROR("Recv error: " + std::string(strerror(errno)));
-        }
+      if (n > 0) {
+        totalRead += n;
+        continue;
+      }
+      if (n == 0) {
+        LOG_WARN("Connection closed by server");
         connected_ = false;
         return false;
       }
-
-      totalRead += n;
+      // EINTR/EAGAIN 不是断连：回到 poll 继续等待
+      if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+        continue;
+      }
+      LOG_ERROR("Recv error: " + std::string(strerror(errno)));
+      connected_ = false;
+      return false;
     }
   }
 
   // 解析头部
-  msg.magic =
-      (header[0] << 24) | (header[1] << 16) | (header[2] << 8) | header[3];
+  msg.magic = (static_cast<uint32_t>(header[0]) << 24) |
+              (static_cast<uint32_t>(header[1]) << 16) |
+              (static_cast<uint32_t>(header[2]) << 8) |
+              static_cast<uint32_t>(header[3]);
 
   // 验证 magic number
   if (msg.magic != MAGIC_NUMBER) {
@@ -3401,8 +3641,10 @@ bool ClusterAgentClient::receiveMessage(AgentMessage& msg) {
 
   // 解析消息类型和长度
   msg.type = static_cast<AgentMessageType>(header[4]);
-  msg.length =
-      (header[5] << 24) | (header[6] << 16) | (header[7] << 8) | header[8];
+  msg.length = (static_cast<uint32_t>(header[5]) << 24) |
+               (static_cast<uint32_t>(header[6]) << 16) |
+               (static_cast<uint32_t>(header[7]) << 8) |
+               static_cast<uint32_t>(header[8]);
 
   // 检查消息长度是否合理（最大 10MB）
   if (msg.length > 10 * 1024 * 1024) {
@@ -3436,18 +3678,23 @@ bool ClusterAgentClient::receiveMessage(AgentMessage& msg) {
 
         ssize_t n =
             recv(sockFd_, &msg.payload[totalRead], msg.length - totalRead, 0);
-        if (n <= 0) {
-          if (n == 0) {
-            LOG_WARN("Connection closed by server during payload read");
-          } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
-            LOG_ERROR("Recv error during payload: " +
-                      std::string(strerror(errno)));
-          }
+        if (n > 0) {
+          totalRead += n;
+          continue;
+        }
+        if (n == 0) {
+          LOG_WARN("Connection closed by server during payload read");
           connected_ = false;
           return false;
         }
-
-        totalRead += n;
+        // EINTR/EAGAIN 不是断连：回到 poll 继续等待
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+          continue;
+        }
+        LOG_ERROR("Recv error during payload: " +
+                  std::string(strerror(errno)));
+        connected_ = false;
+        return false;
       }
     }
   }
