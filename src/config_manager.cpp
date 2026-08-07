@@ -501,6 +501,12 @@ bool ConfigManager::loadUsers(const std::string& path) {
         }
 
         loadedUsers[username] = user;
+        // 旧版无盐 SHA256 哈希已废弃，加载时提醒轮换（登录成功后也会自动升级为 PBKDF2）
+        if (!user.isPbkdf2Hash()) {
+            LOG_WARN("User " + username +
+                     " uses deprecated unsalted SHA256 password hash; "
+                     "please rotate the password to upgrade to PBKDF2");
+        }
         LOG_INFO("Loaded user: " + username);
     }
 

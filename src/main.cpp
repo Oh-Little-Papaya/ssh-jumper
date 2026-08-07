@@ -100,8 +100,8 @@ void printUsage(const char* program) {
               << "  4. Quick:     ssh -p 2222 admin@jump.example.com @1\n"
               << "  5. Reconnect (tmux): ssh -p 2222 admin@jump.example.com (auto-attach)\n"
               << "\nExamples:\n"
-              << "  " << program << " -p 2222 -a 8888 --token cluster-secret --admin-token admin-secret --user admin:StrongPass123\n"
-              << "  " << program << " -d --token cluster-secret --admin-token admin-secret --user-hash admin:PBKDF2$100000$...$...\n";
+              << "  " << program << " -p 2222 -a 8888 --token-file /etc/ssh_jump/cluster_token --admin-token-file /etc/ssh_jump/admin_token\n"
+              << "  SSH_JUMP_CLUSTER_TOKEN=... SSH_JUMP_ADMIN_TOKEN=... " << program << " -d --user-hash admin:PBKDF2$100000$...$...\n";
 }
 
 // 打印版本信息
@@ -392,7 +392,9 @@ int main(int argc, char* argv[]) {
     std::vector<std::pair<std::string, std::string>> cliUsers;
     std::vector<std::pair<std::string, std::string>> cliUsersHash;
     std::string sharedClusterToken;
+    std::string sharedClusterTokenSource;
     std::string adminApiToken;
+    std::string adminApiTokenSource;
     std::string clusterTlsCertFile;
     std::string clusterTlsKeyFile;
     std::string clusterTlsCaFile;
@@ -539,6 +541,7 @@ int main(int argc, char* argv[]) {
             }
             case OPT_SHARED_TOKEN:
                 sharedClusterToken = trimString(optarg);
+                sharedClusterTokenSource = "--token";
                 break;
             case OPT_SHARED_TOKEN_FILE: {
                 std::string token = readTokenFromFile(trimString(optarg));
@@ -546,10 +549,12 @@ int main(int argc, char* argv[]) {
                     return 1;
                 }
                 sharedClusterToken = token;
+                sharedClusterTokenSource = "--token-file";
                 break;
             }
             case OPT_ADMIN_TOKEN:
                 adminApiToken = trimString(optarg);
+                adminApiTokenSource = "--admin-token";
                 break;
             case OPT_ADMIN_TOKEN_FILE: {
                 std::string token = readTokenFromFile(trimString(optarg));
@@ -557,6 +562,7 @@ int main(int argc, char* argv[]) {
                     return 1;
                 }
                 adminApiToken = token;
+                adminApiTokenSource = "--admin-token-file";
                 break;
             }
             case OPT_HOST_KEY_PATH:
@@ -718,12 +724,14 @@ int main(int argc, char* argv[]) {
         const char* envToken = std::getenv("SSH_JUMP_CLUSTER_TOKEN");
         if (envToken != nullptr && envToken[0] != '\0') {
             sharedClusterToken = trimString(envToken);
+            sharedClusterTokenSource = "SSH_JUMP_CLUSTER_TOKEN";
         }
     }
     if (adminApiToken.empty()) {
         const char* envAdminToken = std::getenv("SSH_JUMP_ADMIN_TOKEN");
         if (envAdminToken != nullptr && envAdminToken[0] != '\0') {
             adminApiToken = trimString(envAdminToken);
+            adminApiTokenSource = "SSH_JUMP_ADMIN_TOKEN";
         }
     }
 
@@ -917,12 +925,16 @@ int main(int argc, char* argv[]) {
 
     if (!sharedClusterToken.empty()) {
         clusterManager->setSharedToken(sharedClusterToken);
-        LOG_INFO("Loaded shared cluster token from --token");
+        LOG_INFO("Loaded shared cluster token from " +
+                 (sharedClusterTokenSource.empty() ? std::string("unknown source")
+                                                   : sharedClusterTokenSource));
     }
 
     if (!adminApiToken.empty()) {
         clusterManager->setAdminToken(adminApiToken);
-        LOG_INFO("Loaded admin API token from --admin-token");
+        LOG_INFO("Loaded admin API token from " +
+                 (adminApiTokenSource.empty() ? std::string("unknown source")
+                                              : adminApiTokenSource));
     }
     
     if (sharedClusterToken.empty()) {
@@ -963,30 +975,29 @@ int main(int argc, char* argv[]) {
     }
     LOG_INFO("Child node registry ready, count=" + std::to_string(nodeRegistry->size()));
     
-    // 优先使用权限文件；仅对未配置权限的已启用用户兜底放行为 allow_all。
-    const auto& users = runtimeConfig.users;
-    int fallbackPermissionCount = 0;
-    for (const auto& pair : users) {
-        if (!pair.second.enabled) {
-            continue;
-        }
-        if (permissionsLoaded && assetManager->getUserPermission(pair.first).has_value()) {
-            continue;
-        }
-        UserPermission permission;
-        permission.username = pair.first;
-        permission.allowAll = true;
-        assetManager->upsertUserPermission(permission);
-        ++fallbackPermissionCount;
-    }
+    // 权限文件加载成功时不做任何兜底放行，未配置权限的用户保持默认拒绝；
+    // 仅当权限文件完全缺失时，才对已启用用户兜底放行为 allow_all，并显著告警。
     if (permissionsLoaded) {
         LOG_INFO("Permissions loaded from file: " +
-                 runtimeConfig.assets.permissionsFile +
-                 ", fallback allow_all users=" +
-                 std::to_string(fallbackPermissionCount));
+                 runtimeConfig.assets.permissionsFile);
     } else {
-        LOG_WARN("Permissions file unavailable, fallback allow_all for enabled users=" +
-                 std::to_string(fallbackPermissionCount));
+        const auto& users = runtimeConfig.users;
+        int fallbackPermissionCount = 0;
+        for (const auto& pair : users) {
+            if (!pair.second.enabled) {
+                continue;
+            }
+            UserPermission permission;
+            permission.username = pair.first;
+            permission.allowAll = true;
+            assetManager->upsertUserPermission(permission);
+            ++fallbackPermissionCount;
+        }
+        LOG_WARN("Permissions file unavailable: " +
+                 runtimeConfig.assets.permissionsFile +
+                 ", fallback allow_all for enabled users=" +
+                 std::to_string(fallbackPermissionCount) +
+                 " (ALL enabled users can access ALL assets; restore the permissions file ASAP)");
     }
     
     // 创建并启动 SSH 服务器
