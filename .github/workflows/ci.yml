@@ -36,10 +36,11 @@ jobs:
 
       - name: Configure
         run: |
+          # 注意: ubuntu-22.04 的 libssh-dev 为 0.9.x，不满足 >=0.10.0，
+          # libssh 实际由 CMake 通过 FetchContent 从源码构建（不再传 USE_SYSTEM_LIBSSH=ON）。
           cmake -S . -B build-ci -G Ninja \
             -DCMAKE_BUILD_TYPE=Debug \
             -DENABLE_FOLLY=OFF \
-            -DUSE_SYSTEM_LIBSSH=ON \
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 
@@ -91,10 +92,11 @@ jobs:
 
       - name: Configure with Folly
         run: |
+          # 注意: ubuntu-22.04 的 libssh-dev 为 0.9.x，不满足 >=0.10.0，
+          # libssh 实际由 CMake 通过 FetchContent 从源码构建（不再传 USE_SYSTEM_LIBSSH=ON）。
           cmake -S . -B build-folly -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DENABLE_FOLLY=ON \
-            -DUSE_SYSTEM_LIBSSH=ON \
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 
@@ -143,11 +145,12 @@ jobs:
 
       - name: Configure with ASan
         run: |
+          # 注意: ubuntu-22.04 的 libssh-dev 为 0.9.x，不满足 >=0.10.0，
+          # libssh 实际由 CMake 通过 FetchContent 从源码构建（不再传 USE_SYSTEM_LIBSSH=ON）。
           cmake -S . -B build-asan -G Ninja \
             -DCMAKE_BUILD_TYPE=Debug \
             -DENABLE_ASAN=ON \
             -DENABLE_FOLLY=OFF \
-            -DUSE_SYSTEM_LIBSSH=ON \
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 

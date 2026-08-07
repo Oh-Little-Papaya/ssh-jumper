@@ -1,0 +1,15 @@
+diff --git a/src/pki_crypto.c b/src/pki_crypto.c
+index cbbd134..feccf94 100644
+--- a/src/pki_crypto.c
++++ b/src/pki_crypto.c
+@@ -1256,8 +1256,10 @@ int pki_privkey_build_rsa(ssh_key key,
+         goto fail;
+     }
+ 
++    BN_CTX_free(ctx);
+     return SSH_OK;
+ fail:
++    BN_CTX_free(ctx);
+     RSA_free(key_rsa);
+     EVP_PKEY_free(key->key);
+     return SSH_ERROR;

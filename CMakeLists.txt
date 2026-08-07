@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.14)
+cmake_minimum_required(VERSION 3.16)
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
@@ -35,6 +35,13 @@ project(ssh_jump_server VERSION ${SSHJUMP_PROJECT_VERSION} LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+
+# Default to RelWithDebInfo for single-config generators when no build type is given.
+get_property(SSHJUMP_IS_MULTI_CONFIG GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+if(NOT SSHJUMP_IS_MULTI_CONFIG AND NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
+    message(STATUS "CMAKE_BUILD_TYPE not set; defaulting to RelWithDebInfo")
+endif()
 
 # Compiler warning flags applied only for GNU/Clang/AppleClang.
 add_compile_options(
@@ -85,11 +92,16 @@ if(NOT LIBSSH_FOUND)
     include(FetchContent)
 
     # The source directory can be overridden locally via FETCHCONTENT_SOURCE_DIR_libssh.
+    # PATCH_COMMAND: 修复 libssh 0.11.x 在 OpenSSL < 3.0 下 pki_privkey_build_rsa
+    # 成功/失败路径均未 BN_CTX_free 的上游泄漏(仅影响 OpenSSL 1.1.1 构建,
+    # 0.11.4 仍未修复)。末尾的 "|| git apply -R --check" 使重复 configure 时补丁可幂等跳过。
     FetchContent_Declare(
         libssh
         GIT_REPOSITORY https://gitlab.com/libssh/libssh-mirror.git
-        GIT_TAG libssh-0.11.3
+        GIT_TAG libssh-0.11.4
         GIT_SHALLOW TRUE
+        PATCH_COMMAND git apply ${CMAKE_CURRENT_SOURCE_DIR}/cmake/patches/libssh-0.11.x-bnctx-leak.patch
+                      || git apply -R --check ${CMAKE_CURRENT_SOURCE_DIR}/cmake/patches/libssh-0.11.x-bnctx-leak.patch
     )
 
     # Configure libssh build options.
@@ -113,8 +125,17 @@ else()
     message(STATUS "Using system libssh: ${LIBSSH_VERSION}")
 endif()
 
-# OpenSSL
-find_package(OpenSSL 1.1.1 REQUIRED)
+# OpenSSL: 1.1.1 已 EOL,优先使用 >= 3.0;找不到时回退 >= 1.1.1 并显著告警。
+find_package(OpenSSL 3.0 QUIET)
+if(NOT OpenSSL_FOUND)
+    find_package(OpenSSL 1.1.1 REQUIRED)
+    message(WARNING
+        "OpenSSL ${OPENSSL_VERSION} has reached end-of-life. "
+        "Please upgrade to OpenSSL >= 3.0; support for 1.1.1 will be removed "
+        "in a future release.")
+else()
+    message(STATUS "Using OpenSSL ${OPENSSL_VERSION} (>= 3.0)")
+endif()
 
 # Folly: default to AUTO (use if available, otherwise disable gracefully).
 set(ENABLE_FOLLY "AUTO" CACHE STRING "Enable Folly-based performance optimizations (AUTO/ON/OFF)")
@@ -182,6 +203,16 @@ else()
         FetchContent_MakeAvailable(json)
         message(STATUS "nlohmann_json will be fetched via FetchContent")
     endif()
+endif()
+
+# Security hardening flags for GNU/Clang. Applied at directory scope AFTER all
+# FetchContent dependencies above, so only our own targets (below) are affected.
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
+    add_compile_options(-fstack-protector-strong -fPIE)
+    add_link_options(-pie -Wl,-z,relro,-znow)
+    # -U 先于 -D，避免用户环境已定义 _FORTIFY_SOURCE 时产生重定义警告
+    add_compile_options("$<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:-U_FORTIFY_SOURCE>")
+    add_compile_options("$<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:-D_FORTIFY_SOURCE=2>")
 endif()
 
 # Common sources
