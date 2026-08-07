@@ -11,6 +11,7 @@
 - [部署指南](deployment.md) - 生产环境部署
 
 ### 开发文档
+- [架构文档](architecture.md) - 进程组成、模块划分、线程模型与核心数据流
 - [协议文档](protocol.md) - Agent通信协议详解
 - [性能优化](performance.md) - 性能调优指南
 

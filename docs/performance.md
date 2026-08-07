@@ -4,9 +4,9 @@
 
 当前版本的性能优化主线是将 Agent 转发任务调度从临时线程切换为可选的 Folly 线程池执行器。
 
-- 构建选项: `ENABLE_FOLLY=ON|OFF`
-- 默认行为: `ON`
-- 关闭 Folly 时: 回退到标准库线程实现（兼容无 Folly 环境）
+- 构建选项: `ENABLE_FOLLY=AUTO|ON|OFF`
+- 默认行为: `AUTO`(自动检测,检测到即启用)
+- 关闭/未检测到 Folly 时: 回退到标准库线程实现（兼容无 Folly 环境）
 
 ## 关键实现
 
