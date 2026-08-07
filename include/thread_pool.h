@@ -24,8 +24,9 @@ public:
     // 停止线程池
     void stop();
     
-    // 提交任务
-    void submit(std::function<void()> task);
+    // 提交任务（线程池已停止时返回 false，任务不会被执行，
+    // 调用方需自行处理任务持有的资源）
+    bool submit(std::function<void()> task);
     
     // 获取任务队列大小
     size_t queueSize() const;

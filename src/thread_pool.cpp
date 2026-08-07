@@ -45,16 +45,17 @@ void ThreadPool::stop() {
     LOG_INFO("Thread pool stopped");
 }
 
-void ThreadPool::submit(std::function<void()> task) {
+bool ThreadPool::submit(std::function<void()> task) {
     {
         std::unique_lock<std::mutex> lock(mutex_);
         if (!running_) {
-            return;
+            return false;
         }
         tasks_.push(std::move(task));
     }
-    
+
     cv_.notify_one();
+    return true;
 }
 
 size_t ThreadPool::queueSize() const {
@@ -63,20 +64,17 @@ size_t ThreadPool::queueSize() const {
 }
 
 void ThreadPool::workerLoop() {
-    while (running_) {
+    while (true) {
         std::function<void()> task;
 
         {
             std::unique_lock<std::mutex> lock(mutex_);
             cv_.wait(lock, [this] { return !running_ || !tasks_.empty(); });
 
-            // 如果停止了，立即退出（不处理剩余任务）
-            if (!running_) {
-                return;
-            }
-
+            // 停止时排空队列中的剩余任务再退出，
+            // 避免任务持有的资源（如 ssh_session）被静默丢弃
             if (tasks_.empty()) {
-                continue;
+                return;
             }
 
             task = std::move(tasks_.front());

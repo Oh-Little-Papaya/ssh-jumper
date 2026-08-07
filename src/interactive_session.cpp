@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cctype>
 #include <fstream>
+#include <poll.h>
 #include <sys/stat.h>
 
 #include <nlohmann/json.hpp>
@@ -32,6 +33,81 @@ namespace {
 
 namespace fs = std::filesystem;
 using json = nlohmann::json;
+
+// 目标主机 TCP 连接超时（毫秒），避免目标黑洞时阻塞到内核超时
+constexpr int kTargetConnectTimeoutMs = 10000;
+// DataBridge 读写等待超时（毫秒），替代 1ms 忙轮询
+constexpr int kBridgeIoWaitMs = 100;
+
+// 带超时的 TCP 连接：非阻塞 connect + poll，避免目标不可达时长时间阻塞
+int connectTcpWithTimeout(const std::string& host, int port, int timeoutMs) {
+    // 使用 getaddrinfo 进行线程安全的地址解析
+    struct addrinfo hints, *result = nullptr;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+
+    int gaiRet = getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &result);
+    if (gaiRet != 0 || !result) {
+        LOG_ERROR("Failed to resolve host: " + host + " - " + std::string(gai_strerror(gaiRet)));
+        return -1;
+    }
+
+    int connectedFd = -1;
+    for (auto* ai = result; ai != nullptr; ai = ai->ai_next) {
+        int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0) {
+            continue;
+        }
+        if (setNonBlocking(fd) < 0) {
+            close(fd);
+            continue;
+        }
+
+        int ret = ::connect(fd, ai->ai_addr, ai->ai_addrlen);
+        if (ret < 0 && errno != EINPROGRESS) {
+            close(fd);
+            continue;
+        }
+
+        if (ret < 0) {
+            // 连接进行中，等待可写或超时
+            struct pollfd pfd {fd, POLLOUT, 0};
+            if (poll(&pfd, 1, timeoutMs) <= 0) {
+                close(fd);
+                continue;
+            }
+
+            int error = 0;
+            socklen_t len = sizeof(error);
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) < 0 || error != 0) {
+                close(fd);
+                continue;
+            }
+        }
+
+        // 连接成功后恢复阻塞模式，便于后续 libssh 握手
+        int flags = fcntl(fd, F_GETFL, 0);
+        if (flags >= 0) {
+            fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+        }
+        connectedFd = fd;
+        break;
+    }
+
+    freeaddrinfo(result);
+    return connectedFd;
+}
+
+// 等待 socket 可写，用于 SSH_AGAIN 重试前等待，避免忙轮询
+void waitSocketWritable(int fd, int timeoutMs) {
+    if (fd < 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(timeoutMs));
+        return;
+    }
+    struct pollfd pfd {fd, POLLOUT, 0};
+    poll(&pfd, 1, timeoutMs);
+}
 
 std::string sanitizeRecentAssetFileComponent(const std::string& value) {
     std::string sanitized;
@@ -190,32 +266,8 @@ bool SSHClient::connect(const std::string& host, int port,
                         const std::string& username,
                         const std::string& password,
                         const std::string& privateKey) {
-    // 使用 getaddrinfo 进行线程安全的地址解析
-    struct addrinfo hints, *result = nullptr;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-
-    int gaiRet = getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &result);
-    if (gaiRet != 0 || !result) {
-        LOG_ERROR("Failed to resolve host: " + host + " - " + std::string(gai_strerror(gaiRet)));
-        return false;
-    }
-
-    int connectedFd = -1;
-    for (auto* ai = result; ai != nullptr; ai = ai->ai_next) {
-        int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-        if (fd < 0) {
-            continue;
-        }
-        if (::connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) {
-            connectedFd = fd;
-            break;
-        }
-        close(fd);
-    }
-
-    freeaddrinfo(result);
+    // 非阻塞 connect + poll 超时，避免目标黑洞时线程长时间挂起
+    int connectedFd = connectTcpWithTimeout(host, port, kTargetConnectTimeoutMs);
     if (connectedFd < 0) {
         LOG_ERROR("Failed to connect to " + host + ":" + std::to_string(port));
         return false;
@@ -470,8 +522,8 @@ int SSHClient::read(char* buffer, size_t len) {
         return -1;
     }
 
-    // 使用带超时的读取，在非阻塞模式下更可靠
-    int ret = ssh_channel_read_timeout(channel_, buffer, len, 0, 1);
+    // 使用带超时的读取（等待而非忙轮询），在非阻塞模式下更可靠
+    int ret = ssh_channel_read_timeout(channel_, buffer, len, 0, kBridgeIoWaitMs);
     if (ret < 0 && ret != SSH_AGAIN) {
         LOG_ERROR("Read from channel failed: " + std::to_string(ret));
     }
@@ -481,6 +533,13 @@ int SSHClient::read(char* buffer, size_t len) {
 bool SSHClient::isChannelEof() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return channel_ && ssh_channel_is_eof(channel_);
+}
+
+void SSHClient::sendChannelEof() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (channel_) {
+        ssh_channel_send_eof(channel_);
+    }
 }
 
 int SSHClient::onRead() {
@@ -533,11 +592,12 @@ DataBridge::~DataBridge() {
 }
 
 void DataBridge::start() {
+    activeDirections_ = 2;
     running_ = true;
-    
+
     userToTargetThread_ = std::thread(&DataBridge::userToTargetLoop, this);
     targetToUserThread_ = std::thread(&DataBridge::targetToUserLoop, this);
-    
+
     LOG_INFO("DataBridge started");
 }
 
@@ -567,7 +627,8 @@ void DataBridge::userToTargetLoop() {
             break;
         }
 
-        int n = userConn_->readChannel(buffer, sizeof(buffer), 1);
+        // 带超时等待的读取，避免 1ms 忙轮询
+        int n = userConn_->readChannel(buffer, sizeof(buffer), kBridgeIoWaitMs);
         if (n > 0) {
             if (recorder_) {
                 recorder_->record(SessionRecorder::Direction::USER_INPUT, buffer, n);
@@ -582,7 +643,8 @@ void DataBridge::userToTargetLoop() {
                     running_ = false;
                     break;
                 } else {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    // 等待目标 socket 可写后再重试，避免忙轮询
+                    waitSocketWritable(targetClient_->getFd(), kBridgeIoWaitMs);
                 }
             }
         } else if (n < 0 && n != SSH_AGAIN) {
@@ -590,21 +652,19 @@ void DataBridge::userToTargetLoop() {
             break;
         }
 
-        // n == 0 时需要检查是否 EOF
-        if (n == 0) {
-            if (userConn_->isChannelEof()) {
-                // 用户连接已关闭
-                LOG_INFO("User channel EOF, closing connection");
-                break;
-            }
-            // 否则只是超时，继续循环
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        } else if (n == SSH_AGAIN) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        // n == 0 时需要检查是否 EOF（否则只是读超时，直接继续循环）
+        if (n == 0 && userConn_->isChannelEof()) {
+            // 用户侧 EOF：向目标传播半关闭，目标到用户方向继续转发剩余数据
+            LOG_INFO("User channel EOF, forwarding half-close to target");
+            targetClient_->sendChannelEof();
+            break;
         }
     }
 
-    running_ = false;
+    // 本方向结束；两个方向都结束后整体停止
+    if (--activeDirections_ <= 0) {
+        running_ = false;
+    }
 }
 
 void DataBridge::targetToUserLoop() {
@@ -635,7 +695,10 @@ void DataBridge::targetToUserLoop() {
                     running_ = false;
                     break;
                 } else {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    // 等待用户连接 socket 可写后再重试，避免忙轮询
+                    ssh_session userSession = userConn_->getSession();
+                    waitSocketWritable(userSession ? ssh_get_fd(userSession) : -1,
+                                       kBridgeIoWaitMs);
                 }
             }
         } else if (n < 0 && n != SSH_AGAIN) {
@@ -643,21 +706,20 @@ void DataBridge::targetToUserLoop() {
             break;
         }
 
-        // n == 0 时需要检查是否 EOF
-        if (n == 0) {
-            if (targetClient_->isChannelEof()) {
-                // 目标连接已关闭（用户执行了 exit）
-                LOG_INFO("Target channel EOF, closing connection");
-                break;
-            }
-            // 否则只是超时，继续循环
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        } else if (n == SSH_AGAIN) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        // n == 0 时需要检查是否 EOF（否则只是读超时，直接继续循环）
+        if (n == 0 && targetClient_->isChannelEof()) {
+            // 目标侧 EOF（如对端执行了 exit）：向用户传播半关闭，
+            // 用户到目标方向继续转发直至其也结束
+            LOG_INFO("Target channel EOF, forwarding half-close to user");
+            userConn_->sendChannelEof();
+            break;
         }
     }
 
-    running_ = false;
+    // 本方向结束；两个方向都结束后整体停止
+    if (--activeDirections_ <= 0) {
+        running_ = false;
+    }
 }
 
 // ============================================

@@ -5,6 +5,7 @@
 
 #include "test_framework.h"
 #include "../include/common.h"
+#include "../include/thread_pool.h"
 #include <libssh/libssh.h>
 #include <libssh/server.h>
 #include <fstream>
@@ -459,5 +460,44 @@ TEST(libssh_connection_state, "libssh集成") {
         }
     }
     
+    return true;
+}
+
+// ============================================
+// ThreadPool 测试
+// ============================================
+TEST(thread_pool_submit_after_stop_returns_false, "线程池") {
+    ThreadPool pool(2);
+    pool.start();
+    pool.stop();
+
+    // 停止后提交应失败，任务不会被执行
+    std::atomic<bool> executed{false};
+    ASSERT_FALSE(pool.submit([&executed] { executed = true; }));
+    ASSERT_FALSE(executed.load());
+    return true;
+}
+
+TEST(thread_pool_stop_drains_pending_tasks, "线程池") {
+    ThreadPool pool(1);
+    pool.start();
+
+    // 先提交一个阻塞任务占住唯一的工作线程
+    std::atomic<bool> release{false};
+    ASSERT_TRUE(pool.submit([&release] {
+        while (!release.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }));
+
+    // 后续任务会排队等待
+    std::atomic<int> executed{0};
+    ASSERT_TRUE(pool.submit([&executed] { executed++; }));
+    ASSERT_TRUE(pool.submit([&executed] { executed++; }));
+
+    // 停止时排队任务应被排空执行，而不是静默丢弃
+    release = true;
+    pool.stop();
+    ASSERT_EQ(2, executed.load());
     return true;
 }

@@ -62,6 +62,9 @@ class SSHConnection : public std::enable_shared_from_this<SSHConnection> {
   bool isChannelOpen() const;
   bool isChannelEof() const;
 
+  // 向通道对端发送 EOF（半关闭），线程安全
+  void sendChannelEof();
+
   // 获取连接ID
   const std::string& getId() const { return connId_; }
 

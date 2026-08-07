@@ -10,6 +10,7 @@
 
 #include "ssh_server.h"
 
+#include <poll.h>
 #include <sys/stat.h>
 
 #include <algorithm>
@@ -24,6 +25,12 @@ namespace sshjump {
 namespace {
 
 constexpr long kServerHandshakeTimeoutSeconds = 5;
+// 认证阶段整体超时（秒）：防止客户端连接后不认证，长期占用线程池线程
+constexpr long kAuthPhaseTimeoutSeconds = 60;
+// 认证后等待通道/会话请求的整体超时（秒）
+constexpr long kSessionRequestTimeoutSeconds = 60;
+// 消息循环 poll 等待间隔（毫秒），兼顾 close 请求的响应速度
+constexpr int kMessagePollIntervalMs = 100;
 
 int resolveAuthMethodsMask(const std::string& rawMethods) {
   int mask = 0;
@@ -372,6 +379,13 @@ bool SSHConnection::isChannelEof() const {
   return channel_ && ssh_channel_is_eof(channel_);
 }
 
+void SSHConnection::sendChannelEof() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (channel_) {
+    ssh_channel_send_eof(channel_);
+  }
+}
+
 void SSHConnection::start() {
   ownerThreadId_ = std::this_thread::get_id();
   closeRequested_ = false;
@@ -428,13 +442,25 @@ void SSHConnection::start() {
     // 添加到连接池
     server_->getConnectionPool()->addConnection(connId_, shared_from_this());
 
-    // 回调驱动认证阶段
+    // 回调驱动认证阶段：用 poll 等待可读事件替代 1ms 忙轮询，
+    // 并限制整体认证超时，防止客户端连接后不认证长期占用线程池线程。
     ssh_set_blocking(session, 0);
+    const auto authDeadline =
+        std::chrono::steady_clock::now() +
+        std::chrono::seconds(kAuthPhaseTimeoutSeconds);
     while (!authenticated_ && ssh_is_connected(session) && !closeRequested_) {
+      if (std::chrono::steady_clock::now() >= authDeadline) {
+        LOG_WARN("Authentication timeout, closing connection id=" + connId_);
+        break;
+      }
+      socket_t sessionFd = ssh_get_fd(session);
+      if (sessionFd != -1) {
+        struct pollfd pfd {sessionFd, POLLIN, 0};
+        poll(&pfd, 1, kMessagePollIntervalMs);
+      }
       if (ssh_execute_message_callbacks(session) != SSH_OK) {
         break;
       }
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
   }  // release stateLock before close/handleSession
 
@@ -521,7 +547,20 @@ void SSHConnection::handleSession() {
   }
 
   std::shared_lock<std::shared_mutex> stateLock(stateMutex_);
+  // 等待通道/会话请求：用 poll 等待可读事件替代 1ms 忙轮询，并限制整体等待超时
+  const auto requestDeadline =
+      std::chrono::steady_clock::now() +
+      std::chrono::seconds(kSessionRequestTimeoutSeconds);
   while (ssh_is_connected(session) && !closeRequested_) {
+    if (std::chrono::steady_clock::now() >= requestDeadline) {
+      LOG_WARN("Timeout waiting for channel request, id=" + connId_);
+      break;
+    }
+    socket_t sessionFd = ssh_get_fd(session);
+    if (sessionFd != -1) {
+      struct pollfd pfd {sessionFd, POLLIN, 0};
+      poll(&pfd, 1, kMessagePollIntervalMs);
+    }
     if (ssh_execute_message_callbacks(session) != SSH_OK) {
       if (ssh_is_connected(session)) {
         LOG_ERROR("Failed to process SSH messages: " +
@@ -537,7 +576,6 @@ void SSHConnection::handleSession() {
       startInteractiveSession();
       return;
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
 }
 
@@ -864,12 +902,13 @@ bool SSHServer::start() {
 void SSHServer::stop() {
   running_ = false;
 
-  // 关闭 sshbind 的 socket 来中断 accept 调用
+  // 通过 shutdown 打断阻塞中的 ssh_bind_accept；
+  // 不直接 close 监听 fd：fd 生命周期由 ssh_bind_free 统一管理，
+  // 手动 close 既不能可靠唤醒 accept，还会导致 ssh_bind_free double-close/fd 复用。
   if (sshbind_) {
     socket_t fd = ssh_bind_get_fd(sshbind_);
     if (fd != -1) {
-      int tmpFd = fd;
-      closeSocket(tmpFd);
+      shutdown(fd, SHUT_RDWR);
     }
   }
 
@@ -967,8 +1006,9 @@ void SSHServer::acceptLoop() {
 
     LOG_INFO("New connection from " + clientIpStr);
 
-    // 提交到线程池处理
-    threadPool_->submit([this, session, clientIpStr]() {
+    // 提交到线程池处理；线程池已停止时任务不会执行，
+    // 由当前线程负责释放 session，避免 ssh_session 泄漏
+    bool submitted = threadPool_->submit([this, session, clientIpStr]() {
       auto conn = std::make_shared<SSHConnection>(session, sshbind_, this);
       conn->setClientIp(clientIpStr);
 
@@ -981,6 +1021,11 @@ void SSHServer::acceptLoop() {
 
       conn->start();
     });
+    if (!submitted) {
+      LOG_WARN("Thread pool stopped, dropping connection from " + clientIpStr);
+      ssh_disconnect(session);
+      ssh_free(session);
+    }
   }
 }
 

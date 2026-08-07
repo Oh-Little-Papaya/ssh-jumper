@@ -80,6 +80,9 @@ public:
     // 检查目标通道是否已 EOF（线程安全）
     bool isChannelEof() const;
 
+    // 向目标通道发送 EOF（半关闭），线程安全
+    void sendChannelEof();
+
     // 检查是否已连接
     bool isConnected() const { return connected_; }
     
@@ -125,8 +128,9 @@ public:
     // 停止桥接
     void stop();
     
-    // 是否运行中
-    bool isRunning() const { return running_; }
+    // 是否运行中（外部未停止且仍有转发方向在活动；
+    // 一个方向 EOF 半关闭后另一方向会继续转发直至结束）
+    bool isRunning() const { return running_ && activeDirections_ > 0; }
     
 private:
     // 用户到目标的转发线程
@@ -146,7 +150,10 @@ private:
 
     // 运行标志
     std::atomic<bool> running_;
-    
+
+    // 仍在活动的转发方向数（半关闭：一个方向 EOF 后另一个方向继续）
+    std::atomic<int> activeDirections_{0};
+
     // 转发线程
     std::thread userToTargetThread_;
     std::thread targetToUserThread_;
