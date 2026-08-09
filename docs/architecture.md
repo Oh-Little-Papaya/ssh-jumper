@@ -116,6 +116,8 @@ workerLoop  控制连接收发循环:心跳(30s)、接收 FORWARD_REQUEST、断�
 
 资产目标用户由资产配置/默认目标用户决定;目标主机密钥默认严格校验(TOFU 需显式开启)。
 
+资产目录由 `AssetManager` 每 5s 从 `ClusterManager` 同步;exec 直连(`ssh user@jump <asset>`)未命中时会先 `refreshAssets()` 强制同步一次再重试,不受该同步窗口影响。
+
 ### 4.3 NAT 回拨穿透(反向隧道)
 
 当 Agent 位于 NAT 后、服务端无法直连其 `localIp` 时:

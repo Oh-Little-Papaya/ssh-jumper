@@ -7,7 +7,7 @@
 | 层 | 命令 | 说明 |
 |----|------|------|
 | 单元测试 | `./build/ssh_jump_tests` | Catch2,不依赖外部进程 |
-| 功能测试 | `./build/ssh_jump_func_tests` | 真实拉起 server/agent 子进程,覆盖注册、多 Agent、错误 token、TLS |
+| 功能测试 | `./build/ssh_jump_func_tests` | 真实拉起 server/agent 子进程:注册、多 Agent、错误 token、TLS、mTLS、端到端 SSH 会话(含 NAT 回拨,依赖本机 ssh/sshd,缺失自动 SKIP) |
 | Docker E2E | `cd docker && ./test.sh` | 完整多容器环境,含 NAT 回拨链路检查 |
 
 ## Docker 环境
@@ -19,6 +19,6 @@
 
 ## 功能测试环境(func_tests/test_env.h)
 
-- 临时目录生成全套配置:用户文件、agent 配置、自签 TLS 证书(SAN 含 `DNS:localhost, IP:127.0.0.1`)
+- 临时目录生成全套配置:用户文件、agent 配置、测试 CA 及 CA 签发的服务端/客户端证书(SAN 含 `DNS:localhost, IP:127.0.0.1`)
 - server 以 `--cluster-tls-cert/key` 启动;agent 以 `--cluster-tls --cluster-tls-ca` 启动
 - 端口随机分配,测试结束自动清理

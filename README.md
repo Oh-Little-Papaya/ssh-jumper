@@ -31,21 +31,21 @@ ssh_jump_server \
   -a 8888 \
   --listen-address 0.0.0.0 \
   --cluster-listen-address 0.0.0.0 \
-  --token <CLUSTER_TOKEN> \
-  --admin-token <ADMIN_TOKEN> \
+  --token-file /etc/ssh_jump/cluster_token \
+  --admin-token-file /etc/ssh_jump/admin_token \
   --host-key-path /etc/ssh_jump/host_key \
   --user admin:<GENERATE_STRONG_PASSWORD> \
   --default-target-user root
 ```
 
 说明：
-- `--token` 仅用于 Agent 注册认证。
-- `--admin-token` 仅用于运行时管理接口认证（`ssh_jump_cluster_admin_tool`）。
+- `--token-file` 指向仅用于 Agent 注册认证的集群 token 文件；也可用环境变量 `SSH_JUMP_CLUSTER_TOKEN`。
+- `--admin-token-file` 指向仅用于运行时管理接口认证（`ssh_jump_cluster_admin_tool`）的 admin token 文件；也可用环境变量 `SSH_JUMP_ADMIN_TOKEN`。
 - `--host-key-path` 指向持久化 SSH 主机密钥；如文件不存在，服务端会自动生成并设置为 `0600`。
 - 控制通道支持 `--cluster-tls-cert`/`--cluster-tls-key` 启用 TLS，Agent/管理工具通过 `--cluster-tls`/`--tls-ca` 连接。
 - 启动时必须通过 `--user` 或 `--user-hash` 提供至少一个账户，不再自动创建历史默认弱口令账户。
-- 实际部署时请将 `<CLUSTER_TOKEN>`、`<ADMIN_TOKEN>` 和 `<GENERATE_STRONG_PASSWORD>` 替换为强随机值，不要提交到代码仓库或 systemd 单元文件中。
-- 默认不限制连接并发；如需限流可设置 `--max-connections-per-minute <n>`。
+- 实际部署时请将 token 文件内容与 `<GENERATE_STRONG_PASSWORD>` 设为强随机值，不要提交到代码仓库或 systemd 单元文件中。
+- 默认并发上限 10000（`--max-connections` 可调）；按 IP 限流可用 `--max-connections-per-minute <n>`（默认 0 不限）。
 
 ## 3) 启动 jump-agent
 

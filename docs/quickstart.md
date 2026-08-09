@@ -24,22 +24,22 @@ cd ssh-jumper
 ## 2. 准备启动参数（1 分钟）
 
 无需任何配置文件。你只需要准备：
-- 集群共享 token（`--token`）
-- 管理接口 token（`--admin-token`）
+- 集群共享 token（`--token-file` 或环境变量 `SSH_JUMP_CLUSTER_TOKEN`）
+- 管理接口 token（`--admin-token-file` 或环境变量 `SSH_JUMP_ADMIN_TOKEN`）
 - 登录用户（必填，`--user` 或 `--user-hash`）
 - 权限默认全资产访问（无需额外参数）
 
 ## 3. 启动服务器（1 分钟）
 
 ```bash
-# 启动
+# 启动(token 通过文件提供,避免出现在命令行)
 sudo ssh_jump_server \
   -p 2222 \
   -a 8888 \
   --listen-address 0.0.0.0 \
   --cluster-listen-address 0.0.0.0 \
-  --token <CLUSTER_TOKEN> \
-  --admin-token <ADMIN_TOKEN> \
+  --token-file /etc/ssh_jump/cluster_token \
+  --admin-token-file /etc/ssh_jump/admin_token \
   --user admin:<GENERATE_STRONG_PASSWORD> \
   --default-target-user root
 
@@ -49,8 +49,8 @@ sudo ssh_jump_server \
   -a 8888 \
   --listen-address 0.0.0.0 \
   --cluster-listen-address 0.0.0.0 \
-  --token <CLUSTER_TOKEN> \
-  --admin-token <ADMIN_TOKEN> \
+  --token-file /etc/ssh_jump/cluster_token \
+  --admin-token-file /etc/ssh_jump/admin_token \
   --user admin:<GENERATE_STRONG_PASSWORD> \
   --default-target-user root \
   -d

@@ -1,6 +1,6 @@
 # 控制通道协议要点
 
-来源:`docs/protocol.md`(权威)、`src/cluster_manager.cpp`(实现)。
+来源:`docs/protocol.md`(权威)、`src/cluster_manager.cpp` + `src/agent_client.cpp` + `src/cluster_forward.cpp`(实现)。
 
 ## 帧格式
 
