@@ -221,6 +221,8 @@ set(COMMON_SOURCES
     src/event_loop.cpp
     src/thread_pool.cpp
     src/cluster_manager.cpp
+    src/agent_client.cpp
+    src/cluster_forward.cpp
     src/node_registry.cpp
     src/config_manager.cpp
     src/asset_manager.cpp
@@ -332,6 +334,8 @@ if(BUILD_TESTING)
         tests/test_cluster_manager.cpp
         tests/test_node_registry.cpp
         tests/test_tls_transport.cpp
+        tests/test_event_loop.cpp
+        tests/test_session_recorder.cpp
     )
 
     add_executable(ssh_jump_tests ${UNIT_TEST_SOURCES})
@@ -343,6 +347,8 @@ if(BUILD_TESTING)
     set(FUNC_TEST_SOURCES
         func_tests/func_test_main.cpp
         func_tests/test_integration.cpp
+        func_tests/test_mtls.cpp
+        func_tests/test_e2e_ssh.cpp
     )
 
     add_executable(ssh_jump_func_tests ${FUNC_TEST_SOURCES})

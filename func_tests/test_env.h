@@ -240,22 +240,18 @@ public:
     }
     
     bool startServer() {
-        std::vector<std::string> args = {
-            "-p", std::to_string(config_.sshPort),
-            "-a", std::to_string(config_.clusterPort),
-            "--listen-address", "127.0.0.1",
-            "--cluster-listen-address", "127.0.0.1",
-            "--token", config_.clusterToken,
-            "--admin-token", config_.adminToken,
-            "--host-key-path", config_.workDir + "/etc/host_key",
-            "--users-file", config_.workDir + "/etc/users.conf",
-            "--agent-token-file", config_.workDir + "/etc/agent_tokens.conf",
-            "--pid-file", config_.workDir + "/run/ssh_jump.pid",
-            "--default-target-user", "root",
-            "--cluster-tls-cert", clusterCertFile_,
-            "--cluster-tls-key", clusterKeyFile_,
-            "--user", config_.adminUser + ":" + config_.adminPassword
-        };
+        return serverProcess_.start(config_.serverBinary, buildServerArgs(false));
+    }
+
+    // 启用 mTLS 启动服务端（--cluster-tls-ca 要求 Agent/管理工具提供客户端证书）
+    bool startServerWithMtls() {
+        return serverProcess_.start(config_.serverBinary, buildServerArgs(true));
+    }
+
+    // 以标准参数 + 额外 CLI 参数启动服务端（E2E 等需要追加参数的场景）
+    bool startServerWithExtraArgs(const std::vector<std::string>& extraArgs) {
+        std::vector<std::string> args = buildServerArgs(false);
+        args.insert(args.end(), extraArgs.begin(), extraArgs.end());
         return serverProcess_.start(config_.serverBinary, args);
     }
     
@@ -318,6 +314,9 @@ public:
     const std::string& getServerBinary() const { return config_.serverBinary; }
     const std::string& getAgentBinary() const { return config_.agentBinary; }
     const std::string& getAdminBinary() const { return config_.adminBinary; }
+    const std::string& getClusterCaFile() const { return clusterCaFile_; }
+    const std::string& getClientCertFile() const { return clientCertFile_; }
+    const std::string& getClientKeyFile() const { return clientKeyFile_; }
 
     std::vector<std::string> getAgentArgs(const std::string& agentId,
                                           const std::string& token,
@@ -333,6 +332,19 @@ public:
             "--cluster-tls",
             "--cluster-tls-ca", clusterCaFile_
         };
+    }
+
+    // 带客户端证书的 Agent 启动参数（用于 mTLS 场景）
+    std::vector<std::string> getAgentMtlsArgs(const std::string& agentId,
+                                              const std::string& token,
+                                              const std::string& hostname,
+                                              const std::string& ip) const {
+        std::vector<std::string> args = getAgentArgs(agentId, token, hostname, ip);
+        args.push_back("--cluster-tls-cert");
+        args.push_back(clientCertFile_);
+        args.push_back("--cluster-tls-key");
+        args.push_back(clientKeyFile_);
+        return args;
     }
 
     // 注册额外的子进程，确保 cleanup 时一起停止
@@ -354,15 +366,22 @@ public:
         return canConnectToClusterPort();
     }
 
-    bool isNodeOnline(const std::string& agentId) {
+    // mtls=true 时管理工具携带客户端证书（服务端启用 --cluster-tls-ca 的场景）
+    bool isNodeOnline(const std::string& agentId, bool mtls = false) {
         std::string output;
         int exitCode = -1;
-        if (!runAdminTool({"--server", "127.0.0.1",
-                           "--port", std::to_string(config_.clusterPort),
-                           "--admin-token", config_.adminToken,
-                           "--tls-ca", clusterCaFile_,
-                           "--list-nodes"},
-                          output, exitCode) || exitCode != 0) {
+        std::vector<std::string> args = {"--server", "127.0.0.1",
+                                         "--port", std::to_string(config_.clusterPort),
+                                         "--admin-token", config_.adminToken,
+                                         "--tls-ca", clusterCaFile_};
+        if (mtls) {
+            args.push_back("--tls-cert");
+            args.push_back(clientCertFile_);
+            args.push_back("--tls-key");
+            args.push_back(clientKeyFile_);
+        }
+        args.push_back("--list-nodes");
+        if (!runAdminTool(args, output, exitCode) || exitCode != 0) {
             return false;
         }
 
@@ -464,18 +483,76 @@ private:
     }
 
     void generateClusterTlsCerts() {
+        clusterCaFile_ = config_.workDir + "/etc/cluster_ca.pem";
+        clusterCaKeyFile_ = config_.workDir + "/etc/cluster_ca_key.pem";
         clusterCertFile_ = config_.workDir + "/etc/cluster_cert.pem";
         clusterKeyFile_ = config_.workDir + "/etc/cluster_key.pem";
-        clusterCaFile_ = clusterCertFile_;  // 自签证书，CA 即证书本身
+        clientCertFile_ = config_.workDir + "/etc/cluster_client_cert.pem";
+        clientKeyFile_ = config_.workDir + "/etc/cluster_client_key.pem";
 
-        const std::string cmd =
-            "openssl req -x509 -newkey rsa:2048 -keyout " + clusterKeyFile_ +
-            " -out " + clusterCertFile_ +
-            " -days 1 -nodes -subj '/CN=localhost' -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' 2>/dev/null";
-        const int rc = system(cmd.c_str());
-        if (rc != 0) {
-            std::cerr << "[WARN] Failed to generate cluster TLS certs, rc=" << rc << "\n";
+        const std::string serverCsr = config_.workDir + "/etc/cluster_server.csr";
+        const std::string clientCsr = config_.workDir + "/etc/cluster_client.csr";
+        const std::string sanExtFile = config_.workDir + "/etc/cluster_san.ext";
+
+        // 服务端证书 SAN 扩展（覆盖 127.0.0.1 / localhost，与客户端 --server 校验一致）
+        {
+            std::ofstream ext(sanExtFile);
+            ext << "subjectAltName=DNS:localhost,IP:127.0.0.1\n";
         }
+
+        // 1) 测试 CA（自签根证书）
+        // 2) 服务端证书（CA 签发，带 SAN）
+        // 3) 客户端证书（CA 签发，用于 mTLS 场景的 Agent/管理工具）
+        const std::vector<std::string> cmds = {
+            "openssl req -x509 -newkey rsa:2048 -keyout " + clusterCaKeyFile_ +
+                " -out " + clusterCaFile_ +
+                " -days 1 -nodes -subj '/CN=ssh-jump-func-test-ca' 2>/dev/null",
+            "openssl req -newkey rsa:2048 -keyout " + clusterKeyFile_ +
+                " -out " + serverCsr +
+                " -nodes -subj '/CN=localhost' 2>/dev/null",
+            "openssl x509 -req -in " + serverCsr +
+                " -CA " + clusterCaFile_ + " -CAkey " + clusterCaKeyFile_ +
+                " -CAcreateserial -out " + clusterCertFile_ +
+                " -days 1 -extfile " + sanExtFile + " 2>/dev/null",
+            "openssl req -newkey rsa:2048 -keyout " + clientKeyFile_ +
+                " -out " + clientCsr +
+                " -nodes -subj '/CN=ssh-jump-func-test-client' 2>/dev/null",
+            "openssl x509 -req -in " + clientCsr +
+                " -CA " + clusterCaFile_ + " -CAkey " + clusterCaKeyFile_ +
+                " -CAcreateserial -out " + clientCertFile_ +
+                " -days 1 2>/dev/null",
+        };
+        for (const auto& cmd : cmds) {
+            const int rc = system(cmd.c_str());
+            if (rc != 0) {
+                std::cerr << "[WARN] Failed to generate cluster TLS certs, rc=" << rc
+                          << ", cmd=" << cmd << "\n";
+            }
+        }
+    }
+
+    std::vector<std::string> buildServerArgs(bool mtls) const {
+        std::vector<std::string> args = {
+            "-p", std::to_string(config_.sshPort),
+            "-a", std::to_string(config_.clusterPort),
+            "--listen-address", "127.0.0.1",
+            "--cluster-listen-address", "127.0.0.1",
+            "--token", config_.clusterToken,
+            "--admin-token", config_.adminToken,
+            "--host-key-path", config_.workDir + "/etc/host_key",
+            "--users-file", config_.workDir + "/etc/users.conf",
+            "--agent-token-file", config_.workDir + "/etc/agent_tokens.conf",
+            "--pid-file", config_.workDir + "/run/ssh_jump.pid",
+            "--default-target-user", "root",
+            "--cluster-tls-cert", clusterCertFile_,
+            "--cluster-tls-key", clusterKeyFile_,
+            "--user", config_.adminUser + ":" + config_.adminPassword
+        };
+        if (mtls) {
+            args.push_back("--cluster-tls-ca");
+            args.push_back(clusterCaFile_);
+        }
+        return args;
     }
     
     void createServerConfig() {
@@ -560,9 +637,12 @@ private:
     std::vector<ProcessManager*> extraProcesses_;
 
     // 集群控制通道 TLS 测试证书路径
+    std::string clusterCaFile_;
+    std::string clusterCaKeyFile_;
     std::string clusterCertFile_;
     std::string clusterKeyFile_;
-    std::string clusterCaFile_;
+    std::string clientCertFile_;
+    std::string clientKeyFile_;
 };
 
 // 全局测试环境
