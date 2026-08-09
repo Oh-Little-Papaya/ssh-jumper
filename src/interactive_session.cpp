@@ -109,6 +109,16 @@ void waitSocketWritable(int fd, int timeoutMs) {
     poll(&pfd, 1, timeoutMs);
 }
 
+// 等待 socket 可读，用于 SSH_AGAIN 重试前等待，避免忙轮询
+void waitSocketReadable(int fd, int timeoutMs) {
+    if (fd < 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(timeoutMs));
+        return;
+    }
+    struct pollfd pfd {fd, POLLIN, 0};
+    poll(&pfd, 1, timeoutMs);
+}
+
 std::string sanitizeRecentAssetFileComponent(const std::string& value) {
     std::string sanitized;
     sanitized.reserve(value.size());
@@ -485,7 +495,7 @@ bool SSHClient::executeCommand(const std::string& command, std::string& output, 
             break;
         }
         if (n == SSH_AGAIN) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            waitSocketReadable(getFd(), kBridgeIoWaitMs);
             continue;
         }
         break;
@@ -1464,7 +1474,7 @@ void InteractiveSession::sendToUser(const std::string& data) {
         if (ret > 0) {
             written += ret;
         } else if (ret == SSH_AGAIN) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            waitSocketWritable(ssh_get_fd(conn->getSession()), kBridgeIoWaitMs);
         } else if (ret != SSH_AGAIN) {
             break;
         }
