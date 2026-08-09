@@ -86,6 +86,7 @@ void printUsage(const char* program) {
               << "      --forward-task-threads <n>         Forward relay worker threads (default: 4)\n"
               << "      --bridge-idle-timeout-seconds <n>  Forward relay idle timeout (default: 300)\n"
               << "      --max-connections-per-minute <n>   SSH connection rate limit (default: 0, unlimited)\n"
+              << "      --max-connections <n>            Max concurrent SSH connections (default: 10000)\n"
               << "      --pid-file <path>                  PID file path\n"
               << "      --tmux-enabled <true|false>        Enable tmux reconnect sessions (default: false)\n"
               << "      --tmux-session-prefix <prefix>     Tmux session name prefix (default: sj)\n"
@@ -415,6 +416,7 @@ int main(int argc, char* argv[]) {
     int forwardTaskThreads = 4;
     int bridgeIdleTimeoutSeconds = 300;
     int maxConnectionsPerMinute = 0;
+    int maxConnections = DEFAULT_MAX_CONNECTIONS;
     bool runAsDaemon = false;
     bool verbose = false;
     bool tmuxEnabled = false;
@@ -444,6 +446,7 @@ int main(int argc, char* argv[]) {
         OPT_FORWARD_TASK_THREADS,
         OPT_BRIDGE_IDLE_TIMEOUT_SECONDS,
         OPT_MAX_CONNECTIONS_PER_MINUTE,
+        OPT_MAX_CONNECTIONS,
         OPT_USERS_FILE,
         OPT_AGENT_TOKEN_FILE,
         OPT_CLUSTER_TLS_CERT,
@@ -486,6 +489,7 @@ int main(int argc, char* argv[]) {
         {"forward-task-threads", required_argument, nullptr, OPT_FORWARD_TASK_THREADS},
         {"bridge-idle-timeout-seconds", required_argument, nullptr, OPT_BRIDGE_IDLE_TIMEOUT_SECONDS},
         {"max-connections-per-minute", required_argument, nullptr, OPT_MAX_CONNECTIONS_PER_MINUTE},
+        {"max-connections", required_argument, nullptr, OPT_MAX_CONNECTIONS},
         {"pid-file", required_argument, nullptr, OPT_PID_FILE},
         {"tmux-enabled", required_argument, nullptr, OPT_TMUX_ENABLED},
         {"tmux-session-prefix", required_argument, nullptr, OPT_TMUX_SESSION_PREFIX},
@@ -643,6 +647,9 @@ int main(int argc, char* argv[]) {
             case OPT_MAX_CONNECTIONS_PER_MINUTE:
                 maxConnectionsPerMinute = safeStringToInt(optarg, 0);
                 break;
+            case OPT_MAX_CONNECTIONS:
+                maxConnections = safeStringToInt(optarg, DEFAULT_MAX_CONNECTIONS);
+                break;
             case OPT_PID_FILE:
                 pidFile = trimString(optarg);
                 break;
@@ -708,6 +715,10 @@ int main(int argc, char* argv[]) {
     }
     if (maxConnectionsPerMinute < 0 || maxConnectionsPerMinute > 100000) {
         std::cerr << "Invalid max connections per minute: " << maxConnectionsPerMinute << '\n';
+        return 1;
+    }
+    if (maxConnections < 1 || maxConnections > 1000000) {
+        std::cerr << "Invalid max connections: " << maxConnections << '\n';
         return 1;
     }
     if (targetKnownHostsFile.empty()) {
@@ -794,6 +805,7 @@ int main(int argc, char* argv[]) {
         config.security.targetKnownHostsFile = targetKnownHostsFile;
         config.security.targetHostKeyTrustOnFirstUse = targetHostKeyTrustOnFirstUse;
         config.security.maxConnectionsPerMinute = maxConnectionsPerMinute;
+        config.security.maxConnections = maxConnections;
 
         config.tmux.enabled = tmuxEnabled;
         config.tmux.sessionPrefix = tmuxSessionPrefix;
@@ -1016,6 +1028,8 @@ int main(int argc, char* argv[]) {
     sshServer->setNodeRegistry(nodeRegistry);
     const int rateLimitPerMinute = runtimeConfig.security.maxConnectionsPerMinute;
     sshServer->setConnectionRateLimitPerMinute(rateLimitPerMinute);
+    sshServer->setMaxConnections(
+        static_cast<size_t>(runtimeConfig.security.maxConnections));
     if (rateLimitPerMinute <= 0) {
         LOG_INFO("Connection rate limit disabled");
     } else {

@@ -83,6 +83,7 @@ struct SecurityConfig {
     bool allowPortForwarding = false;
     bool allowSftp = false;
     int maxConnectionsPerMinute = 0;  // 0 表示不限流
+    int maxConnections = 10000;       // 全局最大并发 SSH 连接数
     std::string usersFile = "/etc/ssh_jump/users.conf";  // 用户认证文件路径
     std::string targetKnownHostsFile = "/var/lib/ssh_jump/target_known_hosts";
     bool targetHostKeyTrustOnFirstUse = false;

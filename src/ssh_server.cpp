@@ -864,6 +864,14 @@ bool SSHServer::initialize(const std::string& listenAddr, int port,
     }
   }
 
+  // 收敛主机密钥算法：禁用基于 SHA-1 的 ssh-rsa（OpenSSH 8.8+ 默认禁用）
+  if (ssh_bind_options_set(sshbind_, SSH_BIND_OPTIONS_HOSTKEY_ALGORITHMS,
+                           "rsa-sha2-512,rsa-sha2-256,"
+                           "ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,"
+                           "ssh-ed25519") != 0) {
+    LOG_WARN("Failed to restrict host key algorithms, using libssh defaults");
+  }
+
   // 开始监听
   if (ssh_bind_listen(sshbind_) < 0) {
     LOG_ERROR("Failed to bind/listen: " + std::string(ssh_get_error(sshbind_)));
@@ -873,7 +881,7 @@ bool SSHServer::initialize(const std::string& listenAddr, int port,
   }
 
   // 创建连接池
-  connPool_ = std::make_shared<ConnectionPool>();
+  connPool_ = std::make_shared<ConnectionPool>(maxConnections_);
 
   // 创建线程池
   threadPool_ = std::make_shared<ThreadPool>();
@@ -999,6 +1007,15 @@ void SSHServer::acceptLoop() {
     // 检查速率限制
     if (!rateLimiter_.checkAndRecord(clientIpStr)) {
       LOG_WARN("Connection rejected due to rate limiting: " + clientIpStr);
+      ssh_disconnect(session);
+      ssh_free(session);
+      continue;
+    }
+
+    // 检查全局并发连接数上限（避免握手/认证阶段占用线程池资源）
+    if (connPool_ && connPool_->size() >= maxConnections_) {
+      LOG_WARN("Connection rejected: max connections (" +
+               std::to_string(maxConnections_) + ") reached, from " + clientIpStr);
       ssh_disconnect(session);
       ssh_free(session);
       continue;

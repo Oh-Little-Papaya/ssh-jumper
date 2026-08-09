@@ -159,7 +159,10 @@ public:
     void setConnectionRateLimitPerMinute(int maxConnectionsPerMinute) {
         rateLimiter_.setMaxConnectionsPerMinute(maxConnectionsPerMinute);
     }
-    
+
+    // 配置全局最大并发连接数（accept 时硬顶，超出直接拒绝）
+    void setMaxConnections(size_t maxConnections) { maxConnections_ = maxConnections; }
+
 private:
     // 接受连接循环
     void acceptLoop();
@@ -203,6 +206,9 @@ private:
 
     // 认证失败跟踪器
     AuthFailureTracker authFailureTracker_;
+
+    // 全局最大并发连接数
+    size_t maxConnections_ = DEFAULT_MAX_CONNECTIONS;
 };
 
 } // namespace sshjump
