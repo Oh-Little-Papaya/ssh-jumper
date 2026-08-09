@@ -158,7 +158,8 @@ jobs:
         run: cmake --build build-asan
 
       - name: Test with ASan
-        run: ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 ctest --test-dir build-asan --output-on-failure
+        # 不关闭 detect_leaks:泄漏即视为失败(LSan 默认开启,作为硬门禁)
+        run: ASAN_OPTIONS=abort_on_error=1 ctest --test-dir build-asan --output-on-failure
 
       - name: Upload logs on failure
         if: failure()
@@ -170,3 +171,40 @@ jobs:
             build-asan/**/*.log
             build-asan/Testing/Temporary/LastTest.log
           if-no-files-found: ignore
+
+  # 咨询性静态检查:存量代码尚未清零,暂不禁门(continue-on-error);
+  # 待 clang-tidy/clang-format 告警清零后移除 continue-on-error 转为硬门禁。
+  lint:
+    runs-on: ubuntu-22.04
+    continue-on-error: true
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates \
+            clang-format \
+            clang-tidy \
+            cmake \
+            libssl-dev \
+            ninja-build \
+            pkg-config
+
+      - name: clang-format check
+        run: |
+          clang-format --dry-run --Werror \
+            src/*.cpp include/*.h tests/*.cpp tests/*.h func_tests/*.cpp func_tests/*.h
+
+      - name: Configure (compile_commands.json)
+        run: |
+          # libssh 走 FetchContent(ubuntu-22.04 系统包版本过低),clang-tidy 需要编译数据库
+          cmake -S . -B build-lint -G Ninja \
+            -DENABLE_FOLLY=OFF \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+
+      - name: clang-tidy check
+        run: clang-tidy -p build-lint src/*.cpp
