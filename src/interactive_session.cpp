@@ -875,6 +875,14 @@ bool InteractiveSession::tryDirectConnect() {
     auto assets = assetManager_->getUserAssets(username_, true);
     auto matches = parseUserInput(target, assets);
 
+    // 资产缓存每 5s 定时同步,Agent 刚注册时可能尚未进入缓存;
+    // 直连未命中时强制同步一次再重试,消除"菜单可见但直连找不到"的窗口。
+    if (matches.empty()) {
+        assetManager_->refreshAssets();
+        assets = assetManager_->getUserAssets(username_, true);
+        matches = parseUserInput(target, assets);
+    }
+
     if (matches.size() == 1) {
         sendToUser("\r\n正在直接连接到 \033[1;33m" + matches[0].hostname + "\033[0m ...\r\n");
         if (connectToAsset(matches[0])) {

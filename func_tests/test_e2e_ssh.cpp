@@ -267,12 +267,9 @@ FUNC_TEST_WITH_TIMEOUT(e2e_ssh_session_via_reverse_tunnel, "端到端", 90) {
     FUNC_ASSERT_TRUE(agent.start(g_testEnv.getAgentBinary(), agentArgs));
     FUNC_ASSERT_TRUE(waitForNodeOnline("e2e-01", true));
 
-    // AssetManager 的资产缓存每 5 秒才从 ClusterManager 同步一次
-    // （asset_manager.cpp initialize 中的 scheduleRepeat），而 exec 直连目标
-    // 只在会话开始时解析一次；isNodeOnline 查的是 ClusterManager 视图，
-    // 资产进入 AssetManager 缓存最多滞后 5 秒。等待一个同步周期，
-    // 避免“菜单可见但 exec 直连找不到”的竞态。
-    std::this_thread::sleep_for(std::chrono::seconds(6));
+    // 注意:不加额外等待。tryDirectConnect 在直连未命中时会强制
+    // refreshAssets() 重试一次,本用例同时守护该修复——若回退为只读
+    // 5s 定时同步的缓存,此处会因"未找到目标"而失败。
 
     // 7. 经跳板建立会话并执行命令（exec 参数即直连目标资产）
     //    远端执行 echo E2E_$((40+2))_DONE，输出 E2E_42_DONE；
