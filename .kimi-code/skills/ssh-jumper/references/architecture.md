@@ -46,7 +46,9 @@ workerLoop  控制连接收发(心跳/FORWARD_REQUEST)、指数退避重连
 
 ## 关键源码位置
 
-- 控制面:`src/cluster_manager.cpp`(服务端 ClusterManager + Agent ClusterAgentClient 同文件)
+- 控制面服务端:`src/cluster_manager.cpp`(ClusterManager/AgentConnection)
+- Agent 客户端:`src/agent_client.cpp`(ClusterAgentClient)
+- 转发共享:`src/cluster_forward.cpp`(协议编解码/转发执行器/桥接),三者共享声明在 `src/cluster_internal.h`
 - 接入面:`src/ssh_server.cpp`(含 SSHConnection 实现,无独立 ssh_connection.cpp)
 - 会话/桥接:`src/interactive_session.cpp`(InteractiveSession/DataBridge/SSHClient)
 - TLS:`src/tls_transport.cpp`;事件循环:`src/event_loop.cpp`;线程池:`src/thread_pool.cpp`

@@ -74,7 +74,9 @@ src/            # 源码
   main.cpp              # 服务端入口
   agent_main.cpp        # Agent 入口
   cluster_admin_tool.cpp# 管理 CLI
-  cluster_manager.cpp   # Agent 控制通道核心
+  cluster_manager.cpp   # 集群控制面服务端(ClusterManager/AgentConnection)
+  agent_client.cpp      # Agent 控制通道客户端(ClusterAgentClient)
+  cluster_forward.cpp   # 转发共享(协议编解码/执行器/桥接)
   tls_transport.cpp     # TLS 传输层封装
   ...
 tests/          # 单元测试（Catch2）

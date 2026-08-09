@@ -9,7 +9,7 @@
 ```
 
 - Magic 固定 `0x4A534853`("JSHS")
-- 单条消息上限 10MB(`kMaxAgentMessageSize`)
+- 单条消息上限 1MB(`kMaxAgentMessageSize`,控制消息均为 KB 级,上限用于防慢速攻击内存放大)
 - 可选 TLS 1.2+ 承载于 TCP 之上,与应用层 AES-GCM 可叠加(双重保护)
 
 ## 消息类型

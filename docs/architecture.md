@@ -138,7 +138,7 @@ workerLoop  控制连接收发循环:心跳(30s)、接收 FORWARD_REQUEST、断�
 - **密码**:PBKDF2-HMAC-SHA512(100k 迭代,32 字节盐)存储,旧无盐 SHA256 加载时告警、登录成功自动升级。
 - **注入面**:tmux 会话名、录制文件名等进路径/命令的组件全部白名单过滤;无 `system/popen`。
 - **文件写入**:配置/用户/密钥文件统一 `umask(0077)` + 临时文件 + `chmod 0600` + `rename` 原子替换。
-- **DoS 防护**:认证/握手/注册各阶段均有超时;报文长度上限 10MB;事件循环内无阻塞调用。
+- **DoS 防护**:认证/握手/注册各阶段均有超时;报文长度上限 1MB;事件循环内无阻塞调用;SSH 并发连接数有全局硬顶(`--max-connections`,默认 10000)。
 
 ## 6. 目录结构映射
 
@@ -146,7 +146,10 @@ workerLoop  控制连接收发循环:心跳(30s)、接收 FORWARD_REQUEST、断�
 src/main.cpp                服务端入口与装配(两个平面共用事件循环)
 src/agent_main.cpp          Agent 入口
 src/cluster_admin_tool.cpp  管理 CLI
-src/cluster_manager.cpp     控制面核心(服务端 ClusterManager + Agent ClusterAgentClient)
+src/cluster_manager.cpp     控制面服务端(ClusterManager/AgentConnection)
+src/agent_client.cpp        Agent 侧控制客户端(ClusterAgentClient)
+src/cluster_forward.cpp     转发共享(协议编解码/执行器/桥接)
+src/cluster_internal.h      上述三者的 src 内部共享声明
 src/ssh_server.cpp          用户接入面(SSHServer/SSHConnection)
 src/interactive_session.cpp 会话、菜单、DataBridge、SSHClient
 src/tls_transport.cpp       TLS 传输封装

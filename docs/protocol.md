@@ -241,10 +241,11 @@ while True:
 - diffie-hellman-group14-sha256
 
 **主机密钥：**
-- ssh-rsa
 - rsa-sha2-256/512
 - ecdsa-sha2-nistp256/384/521
 - ssh-ed25519
+
+> 基于 SHA-1 的 `ssh-rsa` 已在服务端显式禁用（与 OpenSSH 8.8+ 默认行为一致）。
 
 **加密算法：**
 - aes256-gcm@openssh.com

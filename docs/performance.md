@@ -10,7 +10,7 @@
 
 ## 关键实现
 
-- 转发任务入口: `submitForwardTask`（`src/cluster_manager.cpp`）
+- 转发任务入口: `submitForwardTask`（`src/cluster_forward.cpp`）
 - Folly 模式: `folly::CPUThreadPoolExecutor`
 - 兼容模式: `std::thread(...).detach()`
 

@@ -31,7 +31,7 @@ ctest --test-dir build --output-on-failure   # 单元 + 功能测试
 
 ## 协议要点(详见 references/protocol.md)
 
-- 二进制帧:Magic `0x4A534853`("JSHS") + Type(1B) + Length(4B 大端) + JSON payload,上限 10MB
+- 二进制帧:Magic `0x4A534853`("JSHS") + Type(1B) + Length(4B 大端) + JSON payload,上限 1MB
 - 类型:0x01 REGISTER / 0x02 HEARTBEAT / 0x03 UNREGISTER / 0x06 FORWARD_REQUEST
 - 2.0 起 REGISTER/FORWARD_REQUEST 必须 AES-256-GCM `secure` 封装(token 派生密钥,camelCase 字段,ts+nonce 防重放);明文 snake_case 是 1.x 旧协议,服务端会拒绝
 - 心跳 30s 一次、payload 为空,服务端 90s 未收心跳下线 Agent;响应是 `OK:`/`ERR:` 文本(非 JSON)

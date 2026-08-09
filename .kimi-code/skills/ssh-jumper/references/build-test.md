@@ -40,7 +40,9 @@ ctest --test-dir build --output-on-failure   # 全量
 ```
 
 - 测试框架:Catch2 v2(vendored 在 `tests/catch2/`);旧 `TEST(...)` / `FUNC_TEST_WITH_TIMEOUT(...)` 宏由 `tests/test_framework.h`、`func_tests/func_test_framework.h` 转发到 Catch2
-- 功能测试环境:`func_tests/test_env.h` 自动生成带 SAN(DNS:localhost, IP:127.0.0.1)的自签证书
+- 功能测试:`test_integration.cpp`(注册/多 Agent/错误 token)、`test_mtls.cpp`(mTLS 注册成功/无证书失败)、`test_e2e_ssh.cpp`(本机临时 sshd 的端到端会话 + NAT 回拨链路)
+- 功能测试环境:`func_tests/test_env.h` 生成测试 CA + CA 签发的服务端/客户端证书(SAN 含 DNS:localhost, IP:127.0.0.1)
+- CI:build-and-test / build-folly / build-asan(LSan 泄漏硬门禁)/ lint(clang-tidy + clang-format,咨询性 continue-on-error)
 - 提交前建议:`clang-tidy -p build src/*.cpp`(需 `CMAKE_EXPORT_COMPILE_COMMANDS=ON`)
 - 微基准:`tests/benchmark_forward_executor.cpp`(`-DBUILD_BENCHMARKS=ON`);Folly ON/OFF 对比用 `./docker/perf-compare.sh`
 

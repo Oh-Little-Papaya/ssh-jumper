@@ -27,7 +27,8 @@ ssh_jump_server \
 - `--user`/`--user-hash` 必填至少一个,不再自动创建默认弱口令账户;`--default-target-user` 必填(不再默认 root)
 - token 优先 `--token-file`/`--admin-token-file` 或环境变量 `SSH_JUMP_CLUSTER_TOKEN`/`SSH_JUMP_ADMIN_TOKEN`;不要写进命令行(ps/history 可见)
 - 主机密钥:不存在时自动生成 RSA(并尝试 ECDSA),权限 0600
-- 其他:`--users-file`、`--agent-token-file`、`--pid-file`、`-d` 守护进程、`--max-connections-per-minute` 限流(默认 0=关闭)、`--tmux-enabled true` 断线会话接管(目标无 tmux 自动降级)
+- 其他:`--users-file`、`--agent-token-file`、`--pid-file`、`-d` 守护进程、`--max-connections` 全局并发上限(默认 10000,accept 时直接拒绝)、`--max-connections-per-minute` 限流(默认 0=关闭)、`--tmux-enabled true` 断线会话接管(目标无 tmux 自动降级)
+- 服务端已禁用 SHA-1 主机密钥算法 ssh-rsa(仅 rsa-sha2-*/ecdsa/ed25519)
 - 最近访问记录持久化,交互菜单支持 `@1`/`@2` 快捷重连、序号/名称/模糊/前缀后缀匹配
 
 ## Agent 启动
