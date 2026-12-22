@@ -154,13 +154,14 @@ int startTargetSshd(func_test::ProcessManager& pm, const std::string& sshdPath,
 
     const std::vector<std::string> keyCmds = {
         "ssh-keygen -t ed25519 -f " + hostKey + " -N '' -q",
-        "ssh-keygen -t ed25519 -f " + clientKeyPath + " -N '' -q",
+        "ssh-keygen -t ed25519 -f " + clientKeyPath + " -N test-key-passphrase -q",
     };
     for (const auto& cmd : keyCmds) {
         if (system(cmd.c_str()) != 0) {
             return -1;
         }
     }
+    std::ofstream(clientKeyPath + ".pass") << "test-key-passphrase\n";
     fs::copy_file(clientKeyPath + ".pub", authorizedKeys, ec);
     if (ec) {
         return -1;
@@ -203,11 +204,13 @@ FUNC_TEST_WITH_TIMEOUT(e2e_ssh_session_via_reverse_tunnel, "端到端", 90) {
     // 依赖探测：本机无 OpenSSH 工具链时跳过
     if (!commandExists("ssh") || !commandExists("ssh-keygen") ||
         !commandExists("timeout")) {
+        FUNC_ASSERT_TRUE(std::getenv("SSHJUMP_REQUIRE_E2E") == nullptr);
         std::cout << "    [SKIP] 缺少 ssh/ssh-keygen/timeout，跳过端到端用例" << std::endl;
         return;
     }
     const std::string sshdPath = findSshdPath();
     if (sshdPath.empty()) {
+        FUNC_ASSERT_TRUE(std::getenv("SSHJUMP_REQUIRE_E2E") == nullptr);
         std::cout << "    [SKIP] 未找到 sshd，跳过端到端用例" << std::endl;
         return;
     }
@@ -220,8 +223,7 @@ FUNC_TEST_WITH_TIMEOUT(e2e_ssh_session_via_reverse_tunnel, "端到端", 90) {
     const std::string workDir = g_testEnv.getWorkDir();
 
     // 1. 拉起临时目标 sshd
-    ProcessManager targetSshd;
-    g_testEnv.registerProcess(&targetSshd);
+    auto& targetSshd = g_testEnv.createProcess();
     std::string targetClientKey;
     const int sshdPort = startTargetSshd(targetSshd, sshdPath,
                                          workDir + "/target_sshd", targetClientKey);
@@ -248,11 +250,14 @@ FUNC_TEST_WITH_TIMEOUT(e2e_ssh_session_via_reverse_tunnel, "端到端", 90) {
         "e2e = 0000000000000000000000000000000000000000000000000000000000000000:" +
         readPublicKeyLine(jumpClientKey + ".pub") + "\n"));
     FUNC_ASSERT_TRUE(appendFile(workDir + "/etc/user_permissions.conf",
-        "[user:e2e]\nallow_all = true\n\n"));
+        "[user:e2e]\nallowed_assets = e2e-01\ntarget_user = " + targetUser + "\n\n"));
 
     // 5. 启动服务端：目标认证走私钥，目标主机密钥 TOFU 到临时 known_hosts
     FUNC_ASSERT_TRUE(g_testEnv.startServerWithExtraArgs({
-        "--default-target-user", targetUser,
+        "--default-target-user", "unused-fallback",
+        "--default-target-key-password-file", targetClientKey + ".pass",
+        "--ssh-idle-seconds", "4",
+        "--recording", "required",
         "--default-target-private-key", targetClientKey,
         "--target-known-hosts-file", workDir + "/etc/target_known_hosts",
         "--target-host-key-trust-on-first-use", "true"
@@ -260,8 +265,7 @@ FUNC_TEST_WITH_TIMEOUT(e2e_ssh_session_via_reverse_tunnel, "端到端", 90) {
     FUNC_ASSERT_TRUE(g_testEnv.waitForServerReady());
 
     // 6. 启动 Agent 并等待注册上线
-    ProcessManager agent;
-    g_testEnv.registerProcess(&agent);
+    auto& agent = g_testEnv.createProcess();
     std::vector<std::string> agentArgs =
         g_testEnv.getAgentArgs("e2e-01", "e2e01-secret-token", "e2e-01", "10.10.6.66");
     FUNC_ASSERT_TRUE(agent.start(g_testEnv.getAgentBinary(), agentArgs));
@@ -275,9 +279,10 @@ FUNC_TEST_WITH_TIMEOUT(e2e_ssh_session_via_reverse_tunnel, "端到端", 90) {
     //    远端执行 echo E2E_$((40+2))_DONE，输出 E2E_42_DONE；
     //    用计算结果作断言，区别于 PTY 回显的命令原文。
     const std::string innerCmd =
-        "{ sleep 3; printf '%s\\n' 'echo E2E_$((40+2))_DONE'; sleep 3; "
+        "{ sleep 2; printf '%s\\n' 'for n in 1 2 3 4 5 6; do echo output-$n; sleep 1; done; echo E2E_$((40+2))_DONE'; sleep 8; "
         "printf '%s\\n' 'exit'; sleep 2; } | "
-        "ssh -i " + jumpClientKey +
+        "ssh -F /dev/null " + std::string(std::getenv("SSHJUMP_TEST_PTY") ? "-tt" : "-T") +
+        " -i " + jumpClientKey +
         " -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
         " -o IdentitiesOnly=yes -o PreferredAuthentications=publickey"
         " -p " + std::to_string(g_testEnv.getSshPort()) +
@@ -290,6 +295,18 @@ FUNC_TEST_WITH_TIMEOUT(e2e_ssh_session_via_reverse_tunnel, "端到端", 90) {
               << output << std::endl;
 
     FUNC_ASSERT_TRUE(output.find("E2E_42_DONE") != std::string::npos);
+    FUNC_ASSERT_EQ(0, exitCode);
+    int recordings = 0;
+    for (auto& file : fs::directory_iterator(workDir + "/log/sessions/e2e")) {
+        if (file.path().extension() != ".rec") continue;
+        ++recordings;
+        std::ifstream input(file.path(), std::ios::binary);
+        const std::string rec(std::istreambuf_iterator<char>(input), {});
+        FUNC_ASSERT_TRUE(rec.find("E2E_42_DONE") != std::string::npos);
+        if (!std::getenv("SSHJUMP_TEST_PTY"))
+            FUNC_ASSERT_TRUE(rec.find("echo E2E_") == std::string::npos);
+    }
+    FUNC_ASSERT_EQ(1, recordings);
 
     // 清理
     agent.stop();

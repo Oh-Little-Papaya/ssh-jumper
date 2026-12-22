@@ -28,7 +28,7 @@ cmake --build build -j$(nproc)
 - CMake >= 3.16;单配置生成器缺省构建类型为 RelWithDebInfo
 - libssh >= 0.10.0;FetchContent 构建 0.11.4 并自动套用 `cmake/patches/libssh-0.11.x-bnctx-leak.patch`(OpenSSL < 3.0 路径的 BN_CTX 泄漏,上游未修)
 - OpenSSL:优先 >= 3.0;回退 1.1.1 时 configure 告警(EOL,未来移除)
-- nlohmann/json 必需;Folly 可选,仅性能路径(转发执行器),缺失回退 std 实现
+- nlohmann/json 必需;Folly 可选,用于转发执行器,AUTO 缺失回退 std,ON 缺失则停止配置
 - 加固 flags(-fstack-protector-strong、-fPIE/-pie、-Wl,-z,relro,-znow、Release 下 -D_FORTIFY_SOURCE=2)只加在自有 target 上,不影响 _deps
 
 ## 测试
@@ -49,3 +49,7 @@ ctest --test-dir build --output-on-failure   # 全量
 ## 产物
 
 `build/` 下:`ssh_jump_server`、`ssh_jump_agent`、`ssh_jump_cluster_admin_tool`、`ssh_jump_user_tool`、`ssh_jump_node_tool`、`ssh_jump_tests`、`ssh_jump_func_tests`。
+
+## 验证构建
+
+`-DENABLE_FOLLY=ON` 缺依赖时必须失败，检查 `compile_commands.json` 中的 `-DSSHJUMP_USE_FOLLY`。`-DENABLE_TSAN=ON` 与 ASan 分开构建。测试需 Python 3、OpenSSH、可用的 PTY 和 OpenSSL CLI。基准使用生产 ForwardExecutor，分别输出调度吞吐和本机转发往返延时。

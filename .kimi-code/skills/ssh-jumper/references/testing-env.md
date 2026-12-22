@@ -22,3 +22,7 @@
 - 临时目录生成全套配置:用户文件、agent 配置、测试 CA 及 CA 签发的服务端/客户端证书(SAN 含 `DNS:localhost, IP:127.0.0.1`)
 - server 以 `--cluster-tls-cert/key` 启动;agent 以 `--cluster-tls --cluster-tls-ca` 启动
 - 端口随机分配,测试结束自动清理
+
+## SSH 回归
+
+`ctest --test-dir build -R SSHSessions --output-on-failure` 验证 12 个真实菜单、重启、审批接口、空闲回收和 PTY 变化。功能环境显式传入临时权限及录制目录。`SSHJUMP_REQUIRE_E2E=1` 使缺少依赖时失败。目标 sshd 可管理 PTY 时可附加 `SSHJUMP_TEST_PTY=1`。运行说明见 `docs/performance.md`。

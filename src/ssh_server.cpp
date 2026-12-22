@@ -9,6 +9,7 @@
  */
 
 #include "ssh_server.h"
+#include <dirent.h>
 
 #include <poll.h>
 #include <sys/stat.h>
@@ -25,13 +26,10 @@ namespace sshjump {
 namespace {
 
 constexpr long kServerHandshakeTimeoutSeconds = 5;
-// 认证阶段整体超时（秒）：防止客户端连接后不认证，长期占用线程池线程
+// 认证阶段整体超时（秒）：防止客户端连接后不认证，长期占用接入名额
 constexpr long kAuthPhaseTimeoutSeconds = 60;
 // 认证后等待通道/会话请求的整体超时（秒）
 constexpr long kSessionRequestTimeoutSeconds = 60;
-// 消息循环 poll 等待间隔（毫秒），兼顾 close 请求的响应速度
-constexpr int kMessagePollIntervalMs = 100;
-
 int resolveAuthMethodsMask(const std::string& rawMethods) {
   int mask = 0;
   for (const auto& tokenRaw : splitString(rawMethods, ',')) {
@@ -192,15 +190,6 @@ bool ConnectionPool::addConnection(const std::string& id,
                                    std::shared_ptr<SSHConnection> conn) {
   std::unique_lock<std::mutex> lock(mutex_);
 
-  // 清理已失效的连接
-  for (auto it = connections_.begin(); it != connections_.end();) {
-    if (it->second.expired()) {
-      it = connections_.erase(it);
-    } else {
-      ++it;
-    }
-  }
-
   // 检查是否超过最大连接数
   if (connections_.size() >= maxSize_) {
     LOG_WARN("Connection pool full, rejecting new connection");
@@ -236,41 +225,6 @@ size_t ConnectionPool::size() const {
   return connections_.size();
 }
 
-void ConnectionPool::cleanupTimeoutConnections(int timeoutSeconds) {
-  auto now = std::chrono::steady_clock::now();
-  std::vector<std::string> toRemove;
-
-  {
-    std::unique_lock<std::mutex> lock(mutex_);
-
-    for (auto& pair : connections_) {
-      auto conn = pair.second.lock();
-      if (!conn) {
-        toRemove.push_back(pair.first);
-      } else {
-        auto lastActivity = conn->getLastActivity();
-        auto elapsed =
-            std::chrono::duration_cast<std::chrono::seconds>(now - lastActivity)
-                .count();
-
-        if (elapsed > timeoutSeconds) {
-          toRemove.push_back(pair.first);
-        }
-      }
-    }
-  }
-
-  // 请求关闭超时连接（让连接线程自行完成清理，避免跨线程 close 引发数据竞争）
-  for (const auto& id : toRemove) {
-    auto conn = getConnection(id);
-    if (conn) {
-      LOG_INFO("Requesting close for timeout connection, id=" + id);
-      conn->requestClose();
-    }
-    removeConnection(id);
-  }
-}
-
 void ConnectionPool::closeAll() {
   std::vector<std::shared_ptr<SSHConnection>> conns;
 
@@ -286,7 +240,7 @@ void ConnectionPool::closeAll() {
   }
 
   for (auto& conn : conns) {
-    conn->close();
+    conn->requestClose();
   }
 }
 
@@ -294,289 +248,84 @@ void ConnectionPool::closeAll() {
 // SSHConnection 实现
 // ============================================
 
-SSHConnection::SSHConnection(ssh_session session, ssh_bind sshbind,
-                             SSHServer* server)
-    : sessionHolder_(session, [](ssh_session_struct* ptr) {
-        if (ptr) {
-          ssh_free(reinterpret_cast<ssh_session>(ptr));
-        }
-      }),
-      sshbind_(sshbind),
-      server_(server),
-      channel_(nullptr),
-      handshakeComplete_(false),
-      authenticated_(false) {
-  memset(&serverCallbacks_, 0, sizeof(serverCallbacks_));
-  connId_ = generateUUID();
-  lastActivity_ = std::chrono::steady_clock::now();
-}
+SSHConnection::SSHConnection(ssh_session session, SSHServer* server, std::string ip)
+    : server_(server), clientIp_(std::move(ip)), connId_(generateUUID()), session_(session) {}
 
-SSHConnection::~SSHConnection() { close(); }
-
-bool SSHConnection::initialize() {
-  if (!getSession()) {
-    LOG_ERROR("SSH session is null");
-    return false;
-  }
-
-  LOG_INFO("SSHConnection initialized, id=" + connId_);
-  return true;
-}
-
-ssh_session SSHConnection::getSession() {
-  std::lock_guard<std::mutex> lock(mutex_);
-  return reinterpret_cast<ssh_session>(sessionHolder_.get());
-}
-
-ssh_channel SSHConnection::getChannel() {
-  std::lock_guard<std::mutex> lock(mutex_);
-  return channel_;
-}
-
-std::chrono::steady_clock::time_point SSHConnection::getLastActivity() const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  return lastActivity_;
-}
-
-void SSHConnection::updateActivity() {
-  std::lock_guard<std::mutex> lock(mutex_);
-  lastActivity_ = std::chrono::steady_clock::now();
-}
-
-int SSHConnection::readChannel(char* buffer, size_t len, int timeoutMs) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (!channel_) {
-    return -1;
-  }
-  return ssh_channel_read_timeout(channel_, buffer, len, 0, timeoutMs);
-}
-
-int SSHConnection::writeChannel(const char* data, size_t len) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (!channel_) {
-    return -1;
-  }
-  return ssh_channel_write(channel_, data, len);
-}
-
-bool SSHConnection::hasSession() const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  return sessionHolder_ != nullptr;
-}
-
-bool SSHConnection::hasChannel() const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  return channel_ != nullptr;
-}
-
-bool SSHConnection::isChannelOpen() const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  return channel_ && ssh_channel_is_open(channel_);
-}
-
-bool SSHConnection::isChannelEof() const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  return channel_ && ssh_channel_is_eof(channel_);
-}
-
-void SSHConnection::sendChannelEof() {
-  std::lock_guard<std::mutex> lock(mutex_);
+SSHConnection::~SSHConnection() {
+  interactive_.reset();
   if (channel_) {
-    ssh_channel_send_eof(channel_);
+    ssh_channel_close(channel_);
+    ssh_channel_free(channel_);
   }
+  ssh_disconnect(session_);
+  ssh_free(session_);
+  server_->getConnectionPool()->removeConnection(connId_);
 }
 
-void SSHConnection::start() {
-  ownerThreadId_ = std::this_thread::get_id();
-  closeRequested_ = false;
-  closed_ = false;
+void SSHConnection::activity(size_t bytes) {
+  activity_ = Clock::now();
+  if (bytes) server_->addBytes(bytes);
+}
 
-  std::shared_ptr<ssh_session_struct> sessionHolder;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    sessionHolder = sessionHolder_;
-  }
-
-  {
-    std::shared_lock<std::shared_mutex> stateLock(stateMutex_);
-    if (closeRequested_) {
-      return;
-    }
-
-    ssh_session session = reinterpret_cast<ssh_session>(sessionHolder.get());
-    if (!session) {
-      LOG_ERROR("SSH session is null at start");
-      return;
-    }
-
-    const auto config = ConfigManager::getInstance().getServerConfig();
-    const int authMethodsMask = resolveAuthMethodsMask(config.ssh.authMethods);
-    const long handshakeTimeoutSeconds = kServerHandshakeTimeoutSeconds;
-    ssh_options_set(session, SSH_OPTIONS_TIMEOUT, &handshakeTimeoutSeconds);
-
-    // 注册服务端认证回调，避免使用已弃用的 ssh_message_auth_* 接口。
-    memset(&serverCallbacks_, 0, sizeof(serverCallbacks_));
+bool SSHConnection::advance(Interest& io) {
+  if (closing_) return false;
+  if (!initialized_) {
+    initialized_ = true;
+    deadline_ = Clock::now() + std::chrono::seconds(kServerHandshakeTimeoutSeconds);
     serverCallbacks_.userdata = this;
     serverCallbacks_.auth_password_function = &SSHConnection::onAuthPassword;
     serverCallbacks_.auth_pubkey_function = &SSHConnection::onAuthPublickey;
     ssh_callbacks_init(&serverCallbacks_);
-    if (ssh_set_server_callbacks(session, &serverCallbacks_) != SSH_OK) {
-      LOG_ERROR("Failed to set server callbacks: " +
-                std::string(ssh_get_error(session)));
-      return;
-    }
-    ssh_set_message_callback(session, &SSHConnection::onMessage, this);
-    ssh_set_auth_methods(session, authMethodsMask);
-
-    // 处理密钥交换
-    int rc = ssh_handle_key_exchange(session);
-    if (rc != SSH_OK) {
-      LOG_ERROR("SSH key exchange failed: " +
-                std::string(ssh_get_error(session)));
-      return;
-    }
-
-    handshakeComplete_ = true;
-    LOG_INFO("SSH handshake successful, id=" + connId_);
-
-    // 添加到连接池
-    server_->getConnectionPool()->addConnection(connId_, shared_from_this());
-
-    // 回调驱动认证阶段：用 poll 等待可读事件替代 1ms 忙轮询，
-    // 并限制整体认证超时，防止客户端连接后不认证长期占用线程池线程。
-    ssh_set_blocking(session, 0);
-    const auto authDeadline =
-        std::chrono::steady_clock::now() +
-        std::chrono::seconds(kAuthPhaseTimeoutSeconds);
-    while (!authenticated_ && ssh_is_connected(session) && !closeRequested_) {
-      if (std::chrono::steady_clock::now() >= authDeadline) {
-        LOG_WARN("Authentication timeout, closing connection id=" + connId_);
-        break;
-      }
-      socket_t sessionFd = ssh_get_fd(session);
-      if (sessionFd != -1) {
-        struct pollfd pfd {sessionFd, POLLIN, 0};
-        poll(&pfd, 1, kMessagePollIntervalMs);
-      }
-      if (ssh_execute_message_callbacks(session) != SSH_OK) {
-        break;
-      }
-    }
-  }  // release stateLock before close/handleSession
-
-  if (!authenticated_) {
-    LOG_WARN("Authentication failed or cancelled, id=" + connId_);
-    close();
-    return;
+    if (ssh_set_server_callbacks(session_, &serverCallbacks_) != SSH_OK) return false;
+    ssh_set_message_callback(session_, &SSHConnection::onMessage, this);
+    ssh_set_auth_methods(session_, resolveAuthMethodsMask(server_->settings().authMethods));
+    ssh_set_blocking(session_, 0);
   }
-
-  // 继续处理通道请求
-  handleSession();
-
-  // 确保资源被释放（如果 handleSession 不是通过 close() 结束的）
-  close();
-}
-
-void SSHConnection::requestClose() {
-  closeRequested_ = true;
-
-  std::shared_ptr<InteractiveSession> is;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    is = interactiveSession_;
-  }
-
-  if (is) {
-    is->stop();
-  }
-}
-
-void SSHConnection::close() {
-  if (closed_.exchange(true)) {
-    return;
-  }
-
-  const bool sameThread = (std::this_thread::get_id() == ownerThreadId_);
-  if (!sameThread) {
-    // 从其他线程关闭时，先通知连接线程停止，再等待其退出 libssh 调用窗口
-    requestClose();
-    std::unique_lock<std::shared_mutex> lock(stateMutex_);
-  }
-
-  std::shared_ptr<InteractiveSession> interactiveSession;
-  std::shared_ptr<ssh_session_struct> sessionHolder;
-  ssh_channel channel = nullptr;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    interactiveSession = std::move(interactiveSession_);
-    channel = channel_;
-    channel_ = nullptr;
-    sessionHolder = std::move(sessionHolder_);
-  }
-
-  // 先停止交互会话，再释放 libssh 资源，避免并发读写造成数据竞争。
-  if (interactiveSession) {
-    interactiveSession->stop();
-  }
-
-  if (channel) {
-    ssh_channel_close(channel);
-    ssh_channel_free(channel);
-  }
-
-  if (sessionHolder) {
-    ssh_disconnect(reinterpret_cast<ssh_session>(sessionHolder.get()));
-  }
-
-  if (server_) {
-    server_->getConnectionPool()->removeConnection(connId_);
-  }
-
-  LOG_INFO("SSHConnection closed, id=" + connId_);
-}
-
-void SSHConnection::handleSession() {
-  std::shared_ptr<ssh_session_struct> sessionHolder;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    sessionHolder = sessionHolder_;
-  }
-  ssh_session session = reinterpret_cast<ssh_session>(sessionHolder.get());
-  if (!session) {
-    return;
-  }
-
-  std::shared_lock<std::shared_mutex> stateLock(stateMutex_);
-  // 等待通道/会话请求：用 poll 等待可读事件替代 1ms 忙轮询，并限制整体等待超时
-  const auto requestDeadline =
-      std::chrono::steady_clock::now() +
-      std::chrono::seconds(kSessionRequestTimeoutSeconds);
-  while (ssh_is_connected(session) && !closeRequested_) {
-    if (std::chrono::steady_clock::now() >= requestDeadline) {
-      LOG_WARN("Timeout waiting for channel request, id=" + connId_);
-      break;
-    }
-    socket_t sessionFd = ssh_get_fd(session);
-    if (sessionFd != -1) {
-      struct pollfd pfd {sessionFd, POLLIN, 0};
-      poll(&pfd, 1, kMessagePollIntervalMs);
-    }
-    if (ssh_execute_message_callbacks(session) != SSH_OK) {
-      if (ssh_is_connected(session)) {
-        LOG_ERROR("Failed to process SSH messages: " +
-                  std::string(ssh_get_error(session)));
-      }
-      break;
-    }
-
-    if (interactiveSessionRequested_.exchange(false)) {
-      // 进入交互会话前释放 stateLock，避免 close() 死锁；
-      // 交互会话结束时会从当前线程调用 close()。
-      stateLock.unlock();
-      startInteractiveSession();
-      return;
+  if (!interactive_ && Clock::now() >= deadline_) return false;
+  if (!handshakeComplete_) {
+    // Serialize cold-start libssh provider initialization. Never hold this
+    // lock across SSH_AGAIN, a poll, or an established session's I/O.
+    static std::mutex coldStart;
+    static std::atomic<bool> initialized{false};
+    std::unique_lock<std::mutex> guard(coldStart, std::defer_lock);
+    if (!initialized.load(std::memory_order_acquire)) guard.lock();
+    int rc = ssh_handle_key_exchange(session_);
+    if (rc == SSH_ERROR) return false;
+    if (rc == SSH_OK) {
+      if (guard.owns_lock()) initialized.store(true, std::memory_order_release);
+      handshakeComplete_ = true;
+      deadline_ = Clock::now() + std::chrono::seconds(kAuthPhaseTimeoutSeconds);
     }
   }
+  if (handshakeComplete_ && !interactive_) {
+    const bool wasAuthenticated = authenticated_;
+    if (ssh_execute_message_callbacks(session_) != SSH_OK || !ssh_is_connected(session_)) return false;
+    if (!wasAuthenticated && authenticated_)
+      deadline_ = Clock::now() + std::chrono::seconds(kSessionRequestTimeoutSeconds);
+    if (authenticated_ && interactiveSessionRequested_ && channel_) {
+      activity();
+      interactive_ = std::make_unique<InteractiveSession>(*this, *server_, rawCommand_);
+
+    }
+  }
+  bool wantRead = true;
+  if (interactive_) {
+    if (!interactive_->advance(io, wantRead)) return false;
+    if (!readyReported_) {
+      readyReported_ = true;
+      server_->observeReady(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - accepted_).count());
+    }
+    deadline_ = activity_ + std::chrono::seconds(server_->settings().idleTimeout);
+    if (Clock::now() >= deadline_) {
+      LOG_INFO("SSH idle timeout, id=" + connId_);
+      return false;
+    }
+  }
+  io.deadline = std::min(io.deadline, deadline_);
+  uint32_t events = wantRead ? EPOLLIN : 0u;
+  if (ssh_get_poll_flags(session_) & SSH_WRITE_PENDING) events |= EPOLLOUT;
+  io.watch(ssh_get_fd(session_), events);
+  return true;
 }
 
 int SSHConnection::onAuthPassword(ssh_session session, const char* user,
@@ -729,23 +478,38 @@ void SSHConnection::handleChannelOpen(ssh_message message) {
     return;
   }
 
-  // 使用 libssh 的正确函数接受通道打开请求
-  channel_ = ssh_message_channel_request_open_reply_accept(message);
-  if (!channel_) {
-    ssh_session session = getSession();
-    const std::string err = session ? std::string(ssh_get_error(session))
-                                    : std::string("session closed");
-    LOG_ERROR("Failed to accept channel: " +
-              err);
+  if (channel_) {
+    ssh_message_reply_default(message);
     return;
   }
-
-  // 设置通道为非阻塞模式
+  channel_ = ssh_message_channel_request_open_reply_accept(message);
+  if (!channel_) return;
   ssh_channel_set_blocking(channel_, 0);
+  channelCallbacks_.userdata = this;
+  channelCallbacks_.channel_pty_request_function =
+      [](ssh_session, ssh_channel, const char* term, int w, int h, int, int, void* opaque) {
+        auto& t = static_cast<SSHConnection*>(opaque)->terminal_;
+        if (term && *term && strlen(term) <= 128) t.name = term;
+        t.requested = true;
+        t.resize(w, h);
+        LOG_DEBUG("PTY request user=" + static_cast<SSHConnection*>(opaque)->username_ +
+                  " cols=" + std::to_string(t.cols) + " rows=" + std::to_string(t.rows));
+        return 0;
+      };
+  channelCallbacks_.channel_pty_window_change_function =
+      [](ssh_session, ssh_channel, int w, int h, int, int, void* opaque) {
+        auto& connection = *static_cast<SSHConnection*>(opaque);
+        connection.terminal_.resize(w, h);
+        LOG_DEBUG("PTY resize user=" + connection.username_ +
+                  " cols=" + std::to_string(w) + " rows=" + std::to_string(h));
+        return 0;
+      };
+  ssh_callbacks_init(&channelCallbacks_);
+  if (ssh_set_channel_callbacks(channel_, &channelCallbacks_) != SSH_OK) closing_ = true;
 }
 
 void SSHConnection::handleChannelRequest(ssh_message message) {
-  if (!channel_) {
+  if (!channel_ || interactiveSessionRequested_) {
     ssh_message_reply_default(message);
     return;
   }
@@ -785,28 +549,48 @@ void SSHConnection::handleChannelRequest(ssh_message message) {
   }
 }
 
-void SSHConnection::startInteractiveSession() {
-  LOG_INFO("Starting interactive session, id=" + connId_);
-  interactiveSession_ =
-      std::make_shared<InteractiveSession>(shared_from_this(), server_);
-
-  // 如果有原始命令，设置为直接目标
-  if (!rawCommand_.empty()) {
-    interactiveSession_->setDirectTarget(rawCommand_);
-  }
-
-  // 在当前线程中运行交互式会话（阻塞模式）
-  // 这会处理所有后续的通道通信
-  interactiveSession_->start();
-
-  // 会话结束，断开连接
-  LOG_INFO("Interactive session ended, closing connection id=" + connId_);
-  close();
+void SSHServer::observeReady(int64_t micros) {
+  std::lock_guard<std::mutex> guard(metricsLock_);
+  if (latencies_.size() == 4096) latencies_.pop_front();
+  latencies_.push_back(micros);
 }
 
-// ============================================
-// SSHServer 实现
-// ============================================
+void SSHServer::reportMetrics() {
+  rateLimiter_.cleanup();
+  authFailureTracker_.cleanup();
+  std::deque<int64_t> samples;
+  {
+    std::lock_guard<std::mutex> guard(metricsLock_);
+    samples.swap(latencies_);
+  }
+  std::sort(samples.begin(), samples.end());
+  auto quantile = [&](size_t p) {
+    return samples.empty() ? 0 : samples[(samples.size() * p + 99) / 100 - 1];
+  };
+  size_t pages = 0, resident = 0;
+  std::ifstream("/proc/self/statm") >> pages >> resident;
+  const auto now = std::chrono::steady_clock::now();
+  const auto seconds = std::chrono::duration<double>(now - lastReport_).count();
+  lastReport_ = now;
+  auto count = [](const char* path) {
+    size_t n = 0;
+    if (DIR* dir = opendir(path)) {
+      while (auto entry = readdir(dir)) if (entry->d_name[0] != '.') ++n;
+      closedir(dir);
+    }
+    return n;
+  };
+  auto fds = count("/proc/self/fd");
+  std::ostringstream out;
+  out << "SSH metrics active=" << reactor_.active() << " pending=" << reactor_.pending()
+      << " setup_pending=" << threadPool_->queueSize() << " rejected_total=" << rejected_.load()
+      << " queue_expired_total=" << reactor_.expired() << " ready_samples=" << samples.size()
+      << " ready_us_p95=" << quantile(95) << " ready_us_p99=" << quantile(99)
+      << " bytes_per_sec=" << bytes_.exchange(0) / std::max(0.001, seconds)
+      << " threads=" << count("/proc/self/task") << " open_fds=" << (fds ? fds - 1 : 0)
+      << " rss_bytes=" << resident * sysconf(_SC_PAGESIZE);
+  LOG_INFO(out.str());
+}
 
 SSHServer::SSHServer()
     : sshbind_(nullptr), port_(DEFAULT_SSH_PORT), running_(false) {}
@@ -884,7 +668,10 @@ bool SSHServer::initialize(const std::string& listenAddr, int port,
   connPool_ = std::make_shared<ConnectionPool>(maxConnections_);
 
   // 创建线程池
-  threadPool_ = std::make_shared<ThreadPool>();
+  const auto config = ConfigManager::getInstance().getServerConfig();
+  settings_ = config.ssh;
+  if (!reactor_.start(settings_.ioThreads, settings_.queueCapacity, settings_.queueTimeoutMs)) return false;
+  threadPool_ = std::make_shared<ThreadPool>(config.cluster.forwardTaskThreads, settings_.queueCapacity);
   threadPool_->start();
 
   LOG_INFO("SSHServer initialized on " + listenAddr + ":" +
@@ -929,8 +716,9 @@ void SSHServer::stop() {
     connPool_->closeAll();
   }
 
+  reactor_.stop();
   if (threadPool_) {
-    threadPool_->stop();
+    threadPool_->stop(false);
   }
 
   if (sshbind_) {
@@ -1012,37 +800,16 @@ void SSHServer::acceptLoop() {
       continue;
     }
 
-    // 检查全局并发连接数上限（避免握手/认证阶段占用线程池资源）
-    if (connPool_ && connPool_->size() >= maxConnections_) {
-      LOG_WARN("Connection rejected: max connections (" +
-               std::to_string(maxConnections_) + ") reached, from " + clientIpStr);
-      ssh_disconnect(session);
-      ssh_free(session);
+    // Reserve once before queueing. The task owns the session and its slot
+    // through admission, handshake, menu and forwarding, including expiry.
+    auto conn = std::make_shared<SSHConnection>(session, this, clientIpStr);
+    if (!connPool_->addConnection(conn->getId(), conn)) {
+      ++rejected_;
       continue;
     }
-
-    LOG_INFO("New connection from " + clientIpStr);
-
-    // 提交到线程池处理；线程池已停止时任务不会执行，
-    // 由当前线程负责释放 session，避免 ssh_session 泄漏
-    bool submitted = threadPool_->submit([this, session, clientIpStr]() {
-      auto conn = std::make_shared<SSHConnection>(session, sshbind_, this);
-      conn->setClientIp(clientIpStr);
-
-      if (!conn->initialize()) {
-        LOG_ERROR("Failed to initialize connection");
-        ssh_disconnect(session);
-        ssh_free(session);
-        return;
-      }
-
-      conn->start();
-    });
-    if (!submitted) {
-      LOG_WARN("Thread pool stopped, dropping connection from " + clientIpStr);
-      ssh_disconnect(session);
-      ssh_free(session);
-    }
+    if (!reactor_.submit([owned = std::move(conn)](Interest& io) {
+          return owned->advance(io);
+        })) ++rejected_;
   }
 }
 

@@ -54,6 +54,10 @@ set(CMAKE_CXX_FLAGS_RELEASE "-O3 -DNDEBUG")
 
 # Optional static/dynamic analysis and test options.
 option(ENABLE_ASAN "Enable AddressSanitizer" OFF)
+option(ENABLE_TSAN "Enable ThreadSanitizer" OFF)
+if(ENABLE_TSAN AND ENABLE_ASAN)
+    message(FATAL_ERROR "Use separate build directories for ASan and TSan")
+endif()
 option(ENABLE_CLANG_TIDY "Run clang-tidy during build" OFF)
 option(ALLOW_FETCHCONTENT "Allow downloading missing dependencies" ON)
 option(BUILD_TESTING "Build tests" ON)
@@ -168,7 +172,7 @@ if(ENABLE_FOLLY STREQUAL "ON" OR ENABLE_FOLLY STREQUAL "AUTO")
             set(FOLLY_ENABLED TRUE)
             message(STATUS "Folly found via pkg-config: ${FOLLY_VERSION}")
         elseif(ENABLE_FOLLY STREQUAL "ON")
-            message(STATUS "Folly explicitly requested but not found; disabling Folly support")
+            message(FATAL_ERROR "ENABLE_FOLLY=ON requires a usable Folly target or pkg-config package")
         else()
             message(STATUS "Folly not found; Folly-based optimizations disabled")
         endif()
@@ -215,10 +219,16 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
     add_compile_options("$<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:-D_FORTIFY_SOURCE=2>")
 endif()
 
+if(ENABLE_TSAN)
+    add_compile_options(-fsanitize=thread -fno-omit-frame-pointer)
+    add_link_options(-fsanitize=thread)
+endif()
+
 # Common sources
 set(COMMON_SOURCES
     src/common.cpp
     src/event_loop.cpp
+    src/io_reactor.cpp
     src/thread_pool.cpp
     src/cluster_manager.cpp
     src/agent_client.cpp
@@ -328,6 +338,7 @@ if(BUILD_TESTING)
     # Unit tests (Catch2 v2 single-header vendored under tests/catch2)
     set(UNIT_TEST_SOURCES
         tests/test_main.cpp
+        tests/test_runtime.cpp
         tests/test_config.cpp
         tests/test_common.cpp
         tests/test_asset_manager.cpp
@@ -361,6 +372,11 @@ if(BUILD_TESTING)
         CXX_STANDARD 17
         CXX_STANDARD_REQUIRED ON
     )
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    add_test(NAME SSHSessions COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ssh_sessions.py
+        $<TARGET_FILE:ssh_jump_server> $<TARGET_FILE:ssh_jump_cluster_admin_tool>)
+    set_tests_properties(SSHSessions PROPERTIES LABELS "functional" TIMEOUT 90 SKIP_RETURN_CODE 77)
     add_test(NAME FunctionalTests COMMAND ssh_jump_func_tests)
     set_tests_properties(FunctionalTests PROPERTIES
         LABELS "functional"
@@ -375,25 +391,7 @@ if(BUILD_TESTING)
     # Performance benchmark (only when explicitly requested).
     if(BUILD_BENCHMARKS)
         add_executable(ssh_jump_perf_bench tests/benchmark_forward_executor.cpp)
-        target_include_directories(ssh_jump_perf_bench PRIVATE ${CMAKE_SOURCE_DIR}/include)
-        target_link_libraries(ssh_jump_perf_bench PRIVATE Threads::Threads)
-        target_compile_definitions(ssh_jump_perf_bench PRIVATE SSHJUMP_VERSION="${PROJECT_VERSION}")
-
-        if(FOLLY_ENABLED)
-            target_compile_definitions(ssh_jump_perf_bench PRIVATE SSHJUMP_USE_FOLLY)
-            if(FOLLY_USING_TARGET)
-                target_link_libraries(ssh_jump_perf_bench PRIVATE ${FOLLY_TARGET_NAME})
-            else()
-                if(FOLLY_INCLUDE_DIRS)
-                    target_include_directories(ssh_jump_perf_bench PRIVATE ${FOLLY_INCLUDE_DIRS})
-                endif()
-                if(FOLLY_LIBRARY_DIRS)
-                    target_link_directories(ssh_jump_perf_bench PRIVATE ${FOLLY_LIBRARY_DIRS})
-                endif()
-                target_link_libraries(ssh_jump_perf_bench PRIVATE ${FOLLY_LIBRARIES})
-            endif()
-        endif()
-
+        target_link_libraries(ssh_jump_perf_bench PRIVATE sshjump_static)
         if(ENABLE_ASAN)
             sshjump_add_asan(ssh_jump_perf_bench)
         endif()

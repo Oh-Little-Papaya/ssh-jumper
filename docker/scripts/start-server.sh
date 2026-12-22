@@ -87,9 +87,13 @@ append_csv_option() {
     done
 }
 
-append_csv_option "--user" "$SERVER_USERS"
-SERVER_CMD+=(--token "$CLUSTER_SHARED_TOKEN")
-SERVER_CMD+=(--admin-token "$ADMIN_TOKEN")
+if [[ ! -e /etc/ssh_jump/users.conf ]]; then
+    append_csv_option "--user" "$SERVER_USERS"
+fi
+# The Compose fixture explicitly enrolls unconfigured test nodes.
+export SSH_JUMP_CLUSTER_TOKEN="$CLUSTER_SHARED_TOKEN"
+export SSH_JUMP_ADMIN_TOKEN="$ADMIN_TOKEN"
+SERVER_CMD+=(--allow-shared-registration --permissions-file /etc/ssh_jump/user_permissions.conf)
 append_csv_option "--child-node" "$SERVER_CHILD_NODES"
 
 if [ -n "$DEFAULT_TARGET_PASSWORD" ]; then

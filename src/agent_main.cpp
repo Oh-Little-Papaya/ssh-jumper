@@ -45,6 +45,10 @@ void printUsage(const char* program) {
               << "      --token-file <path> Read authentication token from file\n"
               << "  -n, --hostname <name>   Hostname to register\n"
               << "  -I, --ip <ip>           Local IP address to report (auto-detect if not set)\n"
+              << "      --forward-task-threads <n>  Dial workers (4)\n"
+              << "      --bridge-idle-timeout-seconds <n>  Relay idle limit (300)\n"
+              << "      --queue-capacity <n>  Pending dial limit (256)\n"
+              << "      --queue-timeout-ms <n>  Max queue time (3000)\n"
               << "      --cluster-tls       Use TLS for control channel\n"
               << "      --cluster-tls-ca <path> CA certificate for verifying server (required with --cluster-tls if server uses non-system CA)\n"
               << "      --cluster-tls-cert <path> Client certificate for mTLS (requires --cluster-tls-key)\n"
@@ -54,9 +58,9 @@ void printUsage(const char* program) {
               << "  -h, --help              Show this help message\n"
               << "  -V, --version           Show version information\n"
               << "\nExamples:\n"
-              << "  " << program << " -s jump.example.com -t mysecrettoken\n"
-              << "  " << program << " -s 192.168.1.100 -p 8888 -i web-01 -t token -I 192.168.1.10\n"
-              << "  " << program << " -s jump.example.com -t token -d\n";
+              << "  " << program << " -s jump.example.com --token-file /etc/ssh_jump/node_token\n"
+              << "  " << program << " -s 192.168.1.100 -p 8888 -i web-01 --token-file /etc/ssh_jump/node_token -I 192.168.1.10\n"
+              << "  " << program << " -s jump.example.com --token-file /etc/ssh_jump/node_token -d\n";
 }
 
 // 打印版本信息
@@ -131,6 +135,7 @@ int main(int argc, char* argv[]) {
     // 配置参数
     std::string serverAddr;
     int serverPort = DEFAULT_CLUSTER_PORT;
+    int threads = 4, idle = 300, capacity = 256, queueMs = 3000;
     std::string agentId = generateUUID().substr(0, 8);
     std::string authToken;
     std::string hostname;
@@ -151,6 +156,10 @@ int main(int argc, char* argv[]) {
         {"token-file", required_argument, nullptr, 1001},
         {"hostname", required_argument, nullptr, 'n'},
         {"ip", required_argument, nullptr, 'I'},
+        {"forward-task-threads", required_argument, nullptr, 1006},
+        {"bridge-idle-timeout-seconds", required_argument, nullptr, 1007},
+        {"queue-capacity", required_argument, nullptr, 1008},
+        {"queue-timeout-ms", required_argument, nullptr, 1009},
         {"cluster-tls", no_argument, nullptr, 1002},
         {"cluster-tls-ca", required_argument, nullptr, 1003},
         {"cluster-tls-cert", required_argument, nullptr, 1004},
@@ -207,6 +216,10 @@ int main(int argc, char* argv[]) {
             case 1005:
                 clusterTlsKeyFile = optarg;
                 break;
+            case 1006: threads = safeStringToInt(optarg, -1); break;
+            case 1007: idle = safeStringToInt(optarg, -1); break;
+            case 1008: capacity = safeStringToInt(optarg, -1); break;
+            case 1009: queueMs = safeStringToInt(optarg, -1); break;
             case 'd':
                 runAsDaemon = true;
                 break;
@@ -235,6 +248,11 @@ int main(int argc, char* argv[]) {
     std::cout << '\n';
     
     // 验证必需参数
+    if (threads < 1 || threads > 256 || idle < 1 || idle > 86400 ||
+        capacity < 1 || capacity > 65536 || queueMs < 1 || queueMs > 60000) {
+        std::cerr << "Invalid Agent forwarding limits\n";
+        return 1;
+    }
     if (serverAddr.empty()) {
         std::cerr << "Error: Server address is required (-s option)" << '\n';
         printUsage(argv[0]);
@@ -315,36 +333,10 @@ int main(int argc, char* argv[]) {
     
     // 启动Agent
     LOG_INFO("Starting agent worker...");
-    agent.start();
-    
+    if (!agent.start(threads, idle, capacity, queueMs)) return 1;
     LOG_INFO("Agent started successfully");
-    
-    // 主循环 - 使用短 sleep 周期检查 g_running
-    int checkInterval = 0;
-    while (g_running != 0) {
-        // 每 100ms 检查一次，以便快速响应 Ctrl+C
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        checkInterval++;
-        
-        // 每秒检查一次连接状态
-        if (checkInterval >= 10) {
-            checkInterval = 0;
-            
-            // 检查连接状态
-            if (!agent.isConnected()) {
-                LOG_WARN("Connection lost, attempting to reconnect...");
-                
-                // 尝试重新注册
-                if (!agent.registerToCluster({})) {
-                    LOG_ERROR("Reconnection failed, will retry...");
-                }
-            }
-        }
-    }
-    
-    // 注销并停止
-    LOG_INFO("Unregistering from cluster...");
-    agent.unregister();
+    while (g_running != 0) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    // Worker owns reconnect. Join it before unregistering.
     agent.stop();
     
     LOG_INFO("Agent stopped");

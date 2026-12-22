@@ -24,9 +24,9 @@ ctest --test-dir build --output-on-failure   # 单元 + 功能测试
 ## 运行要点(详见 references/run-deploy.md)
 
 - 端口:`-p 2222`(用户 SSH)、`-a 8888`(Agent 控制通道);回拨端口池默认 38000-38199
-- 必填:`--token`(集群)、`--admin-token`(管理,与集群 token 分离)、`--user`/`--user-hash`、`--default-target-user`(不再默认 root)
+- 日常启动需持久化用户库、独立管理凭据、有效权限文件和 `--default-target-user`。配置目标密钥、独立口令及已核对的 known_hosts。
 - 秘密一律用 `--token-file`/环境变量,不进命令行;token 永不写日志
-- 权限 fail-closed:权限文件缺失才兜底 allow_all 并告警
+- 权限文件缺失或语法错误时拒绝启动。`--user` 和 `--user-hash` 仅在用户库不存在时引导。已配置的 Agent 仅使用对应 ID 的凭据。
 - TLS:服务端 `--cluster-tls-cert/--cluster-tls-key`(加 `--cluster-tls-ca` 即 mTLS);Agent `--cluster-tls [--cluster-tls-ca] [--cluster-tls-cert/--cluster-tls-key]`;管理工具 `--tls-ca [--tls-cert/--tls-key]`;客户端按 `--server` 地址校验主机名(DNS SAN/IP SAN)+ SNI,证书 SAN 必须覆盖实际连接地址
 
 ## 协议要点(详见 references/protocol.md)
@@ -40,11 +40,11 @@ ctest --test-dir build --output-on-failure   # 单元 + 功能测试
 ## 架构要点(详见 references/architecture.md,完整版 docs/architecture.md)
 
 - 服务端单 epoll 事件循环承载控制面全部 IO,回调内禁止阻塞(TLS 握手为非阻塞状态机)
-- 线程:主事件循环 / checkAgentHealth 定时器 / SSH accept 线程 / ThreadPool×8 / DataBridge×2 每会话;Agent 侧 workerLoop + submitForwardTask 转发执行器
-- 数据流:用户 SSH → InteractiveSession → establishForwardConnection → 控制通道下发 FORWARD_REQUEST → Agent 连本地 sshd → DataBridge 双向转发(半关闭传播)
+- 控制面 epoll 和 SSH 接入独立。Server 与 Agent 各有有界拨号池和 IoReactor，已连接的会话由固定 I/O 线程推进。
+- 用户通过认证及授权后进入目标 SSH 状态机。服务端拨号池等待回拨，Agent 中继两端的 TCP 数据。
 - 并发约定:连接级 mutex 串行化 TLS 读写;close 在 manager 锁外;改 epoll 订阅前校验 fd 归属
 
 ## 测试环境(详见 references/testing-env.md)
 
-- `./build/ssh_jump_tests` 单元测试 / `./build/ssh_jump_func_tests` 功能测试(真实拉起 server+agent,含 TLS)
+- `ctest --test-dir build --output-on-failure` 覆盖单元、进程级功能与 Python SSHSessions 测试。ASan、TSan 使用独立构建目录。
 - Docker 完整环境:`docker-compose.yml` + `docker/test.sh`(自动化)、`docker/perf-compare.sh`(Folly ON/OFF 基准)

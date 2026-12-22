@@ -171,6 +171,10 @@ docker exec -it jump-client ssh -p 2222 "$JUMP_USER"@jump-server
 # 快速连接最近访问的第 1 个服务器
 ```
 
+### 测试环境的凭据和持久化
+
+Compose 入口脚本显式打开 `--allow-shared-registration`，仅用于没有预配置身份的测试节点。生产部署请按 [快速开始](../docs/quickstart.md) 配置独立凭据。挂载的 `docker/server-config/user_permissions.conf` 必须包含有效规则。`SERVER_USERS` 仅用于首次创建用户库，已有文件时通过管理工具更新账户。修改环境变量不会覆盖已有用户。
+
 ### 场景 6: 权限测试
 
 **开发者用户 - 只能看到 web/api：**

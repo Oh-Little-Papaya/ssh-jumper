@@ -1,54 +1,34 @@
-# 架构要点
+# SSH Jump Server 架构
 
-完整版见仓库 `docs/architecture.md`(进程组件图、模块职责表、安全架构)。此处为最常被引用的结构性事实。
+## 连接与所有权
 
-## 进程
+用户 SSH 连接终止在跳板机。跳板机为通过授权的目标另建一条 SSH 会话，校验目标主机密钥并使用目标账户认证。Agent 只转发该连接的字节流。用户通道和目标通道由同一 I/O 线程持有。
 
-- `ssh_jump_server`(`src/main.cpp`):唯一面向用户的进程,同时承载 SSH 接入面与集群控制面
-- `ssh_jump_agent`(`src/agent_main.cpp`):被纳管主机上,主动外连注册,桥接流量到本机 sshd
-- `ssh_jump_cluster_admin_tool`:运行时 CRUD(admin token,与集群 token 分离)
-
-## 服务端线程模型
-
-```
-主线程            epoll 事件循环(控制面全部 IO;ClusterManager 与 SSHServer 共用同一 IEventLoop)
-timerThread_      checkAgentHealth:心跳 90s / TLS 握手 10s / 未注册 60s 超时清理
-acceptThread_     ssh_bind_accept → 投递 ThreadPool
-ThreadPool×8      SSHConnection:握手 → 认证(60s)→ 会话
-DataBridge×2/会话  userToTargetLoop / targetToUserLoop(半关闭传播)
-```
-
-- **事件循环回调内禁止阻塞**:TLS accept 握手是非阻塞状态机(`AgentConnection::driveTlsHandshake`,WantRead/WantWrite 推进)
-- `AgentConnection` 连接级 `mutex_` 串行化所有 socket/SSL 读写;`close()` 在 manager 锁外执行
-- `fd_` 为 atomic;`setConnectionWriteInterest` 改 epoll 订阅前校验 fd 归属(防 fd 复用)
-- SSHServer::stop 用 `shutdown(fd, SHUT_RDWR)` 打断 accept,fd 释放归 `ssh_bind_free`
-
-## Agent 线程模型
-
-```
-主线程      初始注册、信号处理、断线检测
-workerLoop  控制连接收发(心跳/FORWARD_REQUEST)、指数退避重连
-转发执行器   submitForwardTask:连接目标 sshd / 回拨端口并中继(Folly 或 std 线程池)
+```mermaid
+flowchart TD
+  A["SSH 客户端"] --> B["SSHServer 接入与限额"]
+  B --> C["IoReactor 会话线程"]
+  C --> D["认证与资产授权"]
+  D --> E["拨号线程池"]
+  E --> F["ClusterManager 控制面"]
+  F --> G["Agent 拨号与回拨"]
+  G --> H["Agent 非阻塞中继"]
+  H <--> I["目标 sshd"]
+  C <--> H
+  E -->|已连接的 FD| C
 ```
 
-`sendMessage`/`receiveMessage`/`registerToCluster` 共用一把递归锁,同一时刻只有一个线程操作控制连接。
+## Server
 
-## 用户会话数据流
+- `src/main.cpp` 初始化用户库、节点凭据、资产权限、控制面和 SSH 入口。控制面由 `src/event_loop.cpp` 处理，`AgentConnection` 管理控制通道 TLS。在线信息在锁内复制为快照。替换节点连接时先切换登记，再在锁外关闭旧连接。心跳、注销及关闭按节点 ID 和当前控制连接判断归属。
+- `src/ssh_server.cpp` 在接入时预留连接名额，覆盖排队、握手、认证、菜单及转发阶段。连接池保存弱引用。排队过期、入队失败和正常退出都会释放名额。
+- `src/io_reactor.cpp` 将任务轮流投递到固定数量的 epoll 线程。每个线程有一个有界队列、eventfd 和定时器表。使用任务序号识别事件，回调前解除旧 FD 监听，按新状态重新注册。停机先停止生产者，再通知并等待各个 I/O 线程清理所属会话。
+- `src/interactive_session.cpp` 在首次进入和刷新时同步资产。直连仅接受唯一的精确结果，菜单序号需要完整解析，最近项目和 tmux 恢复仍检查授权。选定目标后复核用户状态、授权、审批及并发配额。目标会话所有者负责释放配额。
+- 拨号池仅处理 TCP 建连和回拨等待。通过 eventfd 将结果通知会话线程，libssh 对象不在线程间传递。目标阶段依次完成握手、主机密钥检查、认证、通道建立、可选 PTY 和 shell。`SSH_AGAIN` 时等待下一次就绪。双向转发分别限制待写数据，写入停滞 30 秒会结束会话。
+- `src/session_recorder.cpp` 以独占方式建立录制文件。密钥导入、密码计算与录制写盘仍会占用所在工作线程，容量规划应包含这些开销。
 
-```
-用户 SSH 认证 → InteractiveSession 选资产
-→ ClusterManager::establishForwardConnection(assetId, port)
-  → 控制通道下发 FORWARD_REQUEST(AES-GCM 封装,loopback 强制,ts/nonce)
-  → Agent 连本地目标,回拨或直连建立转发通道,返回 fd
-→ SSHClient::connectWithSocket(fd) 把转发通道当传输层向目标 sshd 完成 SSH
-→ DataBridge 双向转发(支持 TCP/SSH 半关闭)
-```
+## Agent
 
-## 关键源码位置
+`src/agent_client.cpp` 在首次注册后由一个控制线程处理心跳、转发请求、断线与退避重连。`src/cluster_forward.cpp` 中的 `ForwardExecutor` 使用有界拨号队列，后端是内部 `ThreadPool` 或 Folly CPU 线程池。成功拨号后将套接字对交给 Agent 自己的 `IoReactor`，每个方向最多保留 16 KiB 待写数据。半关闭只向对应方向发送 EOF，另一个方向可以继续传输。退出时先停止控制线程，再等待运行中的拨号任务，最后释放中继。
 
-- 控制面服务端:`src/cluster_manager.cpp`(ClusterManager/AgentConnection)
-- Agent 客户端:`src/agent_client.cpp`(ClusterAgentClient)
-- 转发共享:`src/cluster_forward.cpp`(协议编解码/转发执行器/桥接),三者共享声明在 `src/cluster_internal.h`
-- 接入面:`src/ssh_server.cpp`(含 SSHConnection 实现,无独立 ssh_connection.cpp)
-- 会话/桥接:`src/interactive_session.cpp`(InteractiveSession/DataBridge/SSHClient)
-- TLS:`src/tls_transport.cpp`;事件循环:`src/event_loop.cpp`;线程池:`src/thread_pool.cpp`
+协议与数据流细节见 `docs/architecture.md` 和 `docs/protocol.md`。

@@ -89,7 +89,7 @@ Agent                              Server
   "agentId": "web-server-01",
   "hostname": "Web Server 01",
   "ipAddress": "10.0.1.5",
-  "authToken": "<CLUSTER_TOKEN>",
+  "authToken": "<该节点独立凭据>",
   "ts": 1710000000,
   "nonce": "random-nonce-hex",
   "services": []
@@ -101,6 +101,8 @@ Agent                              Server
 - `ts`：秒级时间戳，服务端校验时效窗口；`nonce`：随机数，服务端按 TTL 去重以防重放。
 - `jump-agent` 只负责资产注册与心跳，不需要通过命令行声明可暴露服务；`services` 通常为空数组。
 - 服务端按跳板场景默认连接目标 SSH 端口 `22`。
+
+已配置节点仅接受对应 ID 的独立凭据，完整配置优先使用预设地址、主机名和服务。共享注册仅在显式开启 `--allow-shared-registration` 后适用于未配置节点。注册必须提供非空的外层 ID，且与密文内 ID 一致。如果内层包含 `authToken`，其值必须和实际解密凭据一致。
 
 ### 注册响应
 
@@ -115,6 +117,8 @@ Payload 为空（长度 0）。心跳身份由已注册的控制连接确定，�
 **响应：**
 
 成功为 `OK:Heartbeat received`（token 已知时使用 AES-GCM 安全封装）；未注册的连接返回 `ERR:Not registered`。
+
+同一 ID 的新连接成功登记后，服务端关闭旧连接。旧控制连接的心跳、显式注销和延迟关闭均不能改变新登记。
 
 ### 注销消息 (UNREGISTER)
 
@@ -185,7 +189,7 @@ sock.connect(('jump.example.com', 8888))
 payload = json.dumps({
     'agent_id': 'web-server-01',
     'hostname': 'Web Server 01',
-    'auth_token': '<CLUSTER_TOKEN>'
+    'auth_token': '<该节点独立凭据>'
 }).encode()
 
 # 构建消息头部
@@ -228,6 +232,10 @@ while True:
     # 接收确认
     ack = sock.recv(9)
 ```
+
+## 管理审批
+
+管理工具的 `--approve-session USER ASSET_ID` 发送操作 `approve_session`，使用现有管理通道以及 `username`、`agentId`、`ts` 和 `nonce` 字段。成功时在当前进程记录一次有效期五分钟的许可。实际连接仍执行完整授权和并发检查。
 
 ## SSH 协议支持
 

@@ -145,8 +145,7 @@ inline bool validateAndRememberNonce(
 
 // 转发共享函数（定义于 cluster_forward.cpp）
 int connectTcpWithTimeout(const std::string& host, int port, int timeoutMs);
-void bridgeSocketPair(int leftFd, int rightFd);
-void submitForwardTask(std::function<void()> task);
+
 
 }  // namespace sshjump
 

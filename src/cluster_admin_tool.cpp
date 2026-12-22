@@ -33,19 +33,20 @@ std::string readTokenFromFile(const std::string& path) {
 }
 
 void printHelp(const char* program) {
+    std::cout << "  --approve-session <username> <asset-id>  Grant one attempt within 5 minutes\n";
     std::cout << "SSH Jump Cluster Admin Tool\n\n"
               << "Node commands:\n"
-              << "  " << program << " --list-nodes --admin-token <token> [--server <addr>] [--port <port>]\n"
-              << "  " << program << " --get-node <agent_id> --admin-token <token> [--server <addr>] [--port <port>]\n"
-              << "  " << program << " --add-node <agent_id> --ip <ip> --node-token <token> --admin-token <token> [--hostname <name>]\n"
-              << "  " << program << " --update-node <agent_id> --admin-token <token> [--ip <ip>] [--node-token <token>] [--hostname <name>]\n"
-              << "  " << program << " --delete-node <agent_id> --admin-token <token> [--server <addr>] [--port <port>]\n\n"
+              << "  " << program << " --list-nodes --admin-token-file <path> [--server <addr>] [--port <port>]\n"
+              << "  " << program << " --get-node <agent_id> --admin-token-file <path> [--server <addr>] [--port <port>]\n"
+              << "  " << program << " --add-node <agent_id> --ip <ip> --node-token-file <path> --admin-token-file <path> [--hostname <name>]\n"
+              << "  " << program << " --update-node <agent_id> --admin-token-file <path> [--ip <ip>] [--node-token-file <path>] [--hostname <name>]\n"
+              << "  " << program << " --delete-node <agent_id> --admin-token-file <path> [--server <addr>] [--port <port>]\n\n"
               << "User commands:\n"
-              << "  " << program << " --list-users --admin-token <token> [--server <addr>] [--port <port>]\n"
-              << "  " << program << " --get-user <username> --admin-token <token> [--server <addr>] [--port <port>]\n"
-              << "  " << program << " --add-user <username> --admin-token <token> --password <pwd> [--public-key <key>] [--must-change] [--enabled|--disabled]\n"
-              << "  " << program << " --update-user <username> --admin-token <token> [--password <pwd>] [--public-key <key>|--clear-public-key] [--must-change|--no-must-change] [--enabled|--disabled]\n"
-              << "  " << program << " --delete-user <username> --admin-token <token> [--server <addr>] [--port <port>]\n\n"
+              << "  " << program << " --list-users --admin-token-file <path> [--server <addr>] [--port <port>]\n"
+              << "  " << program << " --get-user <username> --admin-token-file <path> [--server <addr>] [--port <port>]\n"
+              << "  " << program << " --add-user <username> --admin-token-file <path> --password <pwd> [--public-key <key>] [--must-change] [--enabled|--disabled]\n"
+              << "  " << program << " --update-user <username> --admin-token-file <path> [--password <pwd>] [--public-key <key>|--clear-public-key] [--must-change|--no-must-change] [--enabled|--disabled]\n"
+              << "  " << program << " --delete-user <username> --admin-token-file <path> [--server <addr>] [--port <port>]\n\n"
               << "Options:\n"
               << "  --server <addr>          Cluster server address (default: 127.0.0.1)\n"
               << "  --port <port>            Cluster server port (default: 8888)\n"
@@ -54,6 +55,7 @@ void printHelp(const char* program) {
               << "  --token <token>          Alias of --admin-token (backward compatible)\n"
               << "  --ip <ip>                Node IP address\n"
               << "  --hostname <name>        Node hostname\n"
+              << "  --node-token-file <path> Read registration token from file\n"
               << "  --node-token <token>     Node token for agent registration\n"
               << "  --password <pwd>         User password (encrypted transport; server hashes)\n"
               << "  --password-file <path>   Read user password from file\n"
@@ -304,6 +306,12 @@ int main(int argc, char* argv[]) {
             continue;
         }
 
+        if (arg == "--approve-session" && i + 2 < argc) {
+            cmd = "approve_session";
+            username = argv[++i];
+            agentId = argv[++i];
+            continue;
+        }
         if (arg == "--list-users") {
             cmd = "list_users";
             continue;
@@ -372,6 +380,12 @@ int main(int argc, char* argv[]) {
             hasHostname = true;
             continue;
         }
+        if (arg == "--node-token-file" && i + 1 < argc) {
+            nodeToken = readTokenFromFile(argv[++i]);
+            if (nodeToken.empty()) return 1;
+            hasNodeToken = true;
+            continue;
+        }
         if (arg == "--node-token" && i + 1 < argc) {
             nodeToken = argv[++i];
             hasNodeToken = true;
@@ -438,7 +452,7 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    if (!isNodeCommand(cmd) && !isUserCommand(cmd)) {
+    if (cmd != "approve_session" && !isNodeCommand(cmd) && !isUserCommand(cmd)) {
         std::cerr << "Unsupported command\n";
         return 1;
     }

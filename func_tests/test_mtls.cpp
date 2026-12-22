@@ -40,10 +40,9 @@ FUNC_TEST_WITH_TIMEOUT(mtls_agent_register_success, "mTLS", 45) {
     FUNC_ASSERT_TRUE(g_testEnv.waitForServerReady());
     FUNC_ASSERT_TRUE(g_testEnv.isServerRunning());
 
-    ProcessManager agent;
-    g_testEnv.registerProcess(&agent);
+    auto& agent = g_testEnv.createProcess();
     std::vector<std::string> args = g_testEnv.getAgentMtlsArgs(
-        "web-01", g_testEnv.getClusterToken(), "web-server-01", "10.10.0.11");
+        "web-01", "web01-secret-token", "web-server-01", "10.10.0.11");
     FUNC_ASSERT_TRUE(agent.start(g_testEnv.getAgentBinary(), args));
 
     // Agent 应通过 mTLS 握手并注册上线
@@ -67,10 +66,9 @@ FUNC_TEST_WITH_TIMEOUT(mtls_agent_without_client_cert_rejected, "mTLS", 40) {
     FUNC_ASSERT_TRUE(g_testEnv.isServerRunning());
 
     // Agent 只开 TLS、不提供客户端证书（--cluster-tls-cert/--cluster-tls-key）
-    ProcessManager agent;
-    g_testEnv.registerProcess(&agent);
+    auto& agent = g_testEnv.createProcess();
     std::vector<std::string> args = g_testEnv.getAgentArgs(
-        "web-01", g_testEnv.getClusterToken(), "web-server-01", "10.10.0.11");
+        "web-01", "web01-secret-token", "web-server-01", "10.10.0.11");
     (void)agent.start(g_testEnv.getAgentBinary(), args);
 
     // Agent 握手失败后会周期性重试（约 5 秒一轮）；

@@ -6,6 +6,7 @@
 #include "cluster_manager.h"
 
 #include "cluster_internal.h"
+#include "forward_executor.h"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -120,8 +121,7 @@ bool ClusterAgentClient::initialize(const std::string& serverAddr,
 
 bool ClusterAgentClient::registerToCluster(
     const std::vector<ServiceInfo>& services) {
-  // 串行化注册：agent_main.cpp 主线程的健康检查重连可能与 workerLoop
-  // 内部的重连并发执行，对 sockFd_/connected_ 产生数据竞争。
+  // 主线程完成首次注册后，仅 workerLoop 负责重连。
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   services_ = services;
 
@@ -233,9 +233,13 @@ bool ClusterAgentClient::registerToCluster(
   return true;
 }
 
-void ClusterAgentClient::start() {
+bool ClusterAgentClient::start(size_t threads, int idle, size_t capacity, int queueMs) {
+  if (workerThread_.joinable()) return false;
+  forward_ = std::make_unique<ForwardExecutor>(threads, idle, capacity, queueMs);
+  if (!forward_->start()) return false;
   running_ = true;
   workerThread_ = std::thread(&ClusterAgentClient::workerLoop, this);
+  return true;
 }
 
 void ClusterAgentClient::stop() {
@@ -243,6 +247,8 @@ void ClusterAgentClient::stop() {
 
   if (workerThread_.joinable()) {
     workerThread_.join();
+    unregister();
+    forward_.reset();
   }
 
   disconnect();
@@ -280,16 +286,19 @@ bool ClusterAgentClient::unregister() {
 
 void ClusterAgentClient::workerLoop() {
   int heartbeatCount = 0;
+  int retryTicks = 10;
   auto nextHeartbeat = std::chrono::steady_clock::now();
 
   while (running_) {
     if (!connected_) {
       if (!registerToCluster(services_)) {
-        for (int i = 0; i < 50 && running_; ++i) {
+        for (int i = 0; i < retryTicks && running_; ++i) {
           std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
+        retryTicks = std::min(300, retryTicks * 2);
         continue;
       }
+      retryTicks = 10;
       nextHeartbeat = std::chrono::steady_clock::now();
     }
 
@@ -468,7 +477,7 @@ void ClusterAgentClient::handleForwardRequest(const std::string& payload) {
   const std::string callbackHost =
       connectBackHost.empty() ? serverAddr_ : connectBackHost;
 
-  submitForwardTask([requestLabel, callbackHost, connectBackPort, targetHost,
+  if (!forward_->submit([executor = forward_.get(), requestLabel, callbackHost, connectBackPort, targetHost,
                      targetPort, callbackToken]() {
     int targetFd =
         connectTcpWithTimeout(targetHost, targetPort, kConnectTimeoutMs);
@@ -506,12 +515,11 @@ void ClusterAgentClient::handleForwardRequest(const std::string& payload) {
              callbackHost + ":" + std::to_string(connectBackPort) +
              " <-> target " + targetHost + ":" + std::to_string(targetPort));
 
-    bridgeSocketPair(tunnelFd, targetFd);
-
-    closeSocket(tunnelFd);
-    closeSocket(targetFd);
-    LOG_INFO("Forward request " + requestLabel + " closed");
-  });
+    if (!executor->bridge(tunnelFd, targetFd))
+      LOG_WARN("Relay admission failed: " + requestLabel);
+  })) {
+    LOG_WARN("Forward queue full: " + requestLabel);
+  }
 }
 
 bool ClusterAgentClient::connectToServer() {

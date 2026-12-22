@@ -6,6 +6,7 @@
 #include "asset_manager.h"
 #include <algorithm>
 #include <fnmatch.h>
+#include <charconv>
 
 #include <nlohmann/json.hpp>
 
@@ -142,7 +143,7 @@ std::vector<AssetInfo> AssetManager::getAllAssets(bool onlineOnly) {
     // 按主机名排序
     std::sort(result.begin(), result.end(), 
               [](const AssetInfo& a, const AssetInfo& b) {
-                  return a.hostname < b.hostname;
+                  return std::tie(a.hostname, a.id) < std::tie(b.hostname, b.id);
               });
     
     return result;
@@ -275,95 +276,61 @@ void AssetManager::syncFromCluster() {
 }
 
 bool AssetManager::loadUserPermissions(const std::string& configPath) {
-    // 从配置文件加载用户权限
-    // 配置文件格式示例:
-    // [user:admin]
-    // allow_all = true
-    // 
-    // [user:developer]
-    // allowed_assets = web-01,web-02,db-01
-    // allowed_patterns = web-*,api-*
-    // denied_assets = db-admin
-    
-    std::ifstream file(configPath);
-    if (!file.is_open()) {
-        LOG_WARN("Failed to open user permissions file: " + configPath);
-        return false;
-    }
-    
+    // Parse and publish a complete snapshot. A failed reload clears old grants.
+    std::unordered_map<std::string, UserPermission> next;
+    std::ifstream input(configPath);
     std::string line;
-    std::string currentUser;
-    UserPermission currentPerm;
-    
-    while (std::getline(file, line)) {
+    std::set<std::string> keys;
+    UserPermission* rule = nullptr;
+    size_t number = 0;
+    auto reject = [&]() {
+        std::unique_lock<std::shared_mutex> lock(mutex_);
+        userPermissions_.clear();
+        LOG_ERROR("Cannot load permissions at " + configPath + " line " + std::to_string(number));
+        return false;
+    };
+    if (!input) return reject();
+    while (std::getline(input, line)) {
+        ++number;
         line = trimString(line);
-        
-        if (line.empty() || line[0] == '#') {
+        if (line.empty() || line[0] == '#' || line[0] == ';') continue;
+        if (line[0] == '[') {
+            if (line.compare(0, 6, "[user:") || line.back() != ']') return reject();
+            auto name = trimString(line.substr(6, line.size() - 7));
+            if (name.empty() || next.count(name)) return reject();
+            rule = &next[name];
+            rule->username = name;
+            keys.clear();
             continue;
         }
-        
-        // 解析 [user:username] 节
-        if (line[0] == '[' && line[line.size() - 1] == ']') {
-            // 保存上一个用户的配置
-            if (!currentUser.empty()) {
-                currentPerm.username = currentUser;
-                userPermissions_[currentUser] = currentPerm;
-                currentPerm = UserPermission();  // 重置
-            }
-            
-            // 提取用户名
-            size_t pos = line.find(':');
-            if (pos != std::string::npos && line.substr(1, pos - 1) == "user") {
-                currentUser = line.substr(pos + 1, line.size() - pos - 2);
-            }
-            continue;
-        }
-        
-        // 解析键值对
-        size_t pos = line.find('=');
-        if (pos == std::string::npos) continue;
-        
-        std::string key = trimString(line.substr(0, pos));
-        std::string value = trimString(line.substr(pos + 1));
-        
-        if (key == "allow_all") {
-            currentPerm.allowAll = (value == "true" || value == "1");
-        } else if (key == "allowed_assets") {
-            auto assets = splitString(value, ',');
-            for (auto& asset : assets) {
-                currentPerm.allowedAssets.push_back(trimString(asset));
-            }
-        } else if (key == "allowed_patterns") {
-            auto patterns = splitString(value, ',');
-            for (auto& pattern : patterns) {
-                currentPerm.allowedPatterns.push_back(trimString(pattern));
-            }
-        } else if (key == "denied_assets") {
-            auto assets = splitString(value, ',');
-            for (auto& asset : assets) {
-                currentPerm.deniedAssets.push_back(trimString(asset));
-            }
+        const auto pos = line.find('=');
+        if (!rule || pos == std::string::npos) return reject();
+        auto key = trimString(line.substr(0, pos));
+        auto value = trimString(line.substr(pos + 1));
+        if (value.empty() || !keys.insert(key).second) return reject();
+        if (key == "allow_all" || key == "need_approval") {
+            if (value != "true" && value != "false" && value != "1" && value != "0") return reject();
+            (key == "allow_all" ? rule->allowAll : rule->needApproval) = value == "true" || value == "1";
         } else if (key == "max_sessions") {
-            int parsed = safeStringToInt(value, currentPerm.maxSessions);
-            if (parsed <= 0) {
-                LOG_WARN("Invalid max_sessions for user " + currentUser + ", keep default");
-            } else {
-                currentPerm.maxSessions = parsed;
+            auto end = value.data() + value.size();
+            auto result = std::from_chars(value.data(), end, rule->maxSessions);
+            if (result.ec != std::errc{} || result.ptr != end || rule->maxSessions < 1) return reject();
+        } else if (key == "target_user") {
+            rule->targetUser = value;
+        } else {
+            auto* list = key == "allowed_assets" ? &rule->allowedAssets :
+                         key == "allowed_patterns" ? &rule->allowedPatterns :
+                         key == "denied_assets" ? &rule->deniedAssets : nullptr;
+            if (!list || value.back() == ',') return reject();
+            for (const auto& item : splitString(value, ',')) {
+                if (trimString(item).empty()) return reject();
+                list->push_back(trimString(item));
             }
-        } else if (key == "need_approval") {
-            currentPerm.needApproval = (value == "true" || value == "1");
         }
     }
-    
-    // 保存最后一个用户的配置
-    if (!currentUser.empty()) {
-        currentPerm.username = currentUser;
-        userPermissions_[currentUser] = currentPerm;
-    }
-    
-    file.close();
-    
-    LOG_INFO("Loaded permissions for " + std::to_string(userPermissions_.size()) + " users");
+    if (input.bad() || next.empty()) return reject();
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    userPermissions_.swap(next);
     return true;
 }
 

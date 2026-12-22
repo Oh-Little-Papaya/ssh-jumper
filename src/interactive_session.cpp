@@ -22,6 +22,9 @@
 #include <algorithm>
 #include <cctype>
 #include <fstream>
+#include <charconv>
+#include <sys/eventfd.h>
+#include <openssl/crypto.h>
 #include <poll.h>
 #include <sys/stat.h>
 
@@ -33,91 +36,6 @@ namespace {
 
 namespace fs = std::filesystem;
 using json = nlohmann::json;
-
-// 目标主机 TCP 连接超时（毫秒），避免目标黑洞时阻塞到内核超时
-constexpr int kTargetConnectTimeoutMs = 10000;
-// DataBridge 读写等待超时（毫秒），替代 1ms 忙轮询
-constexpr int kBridgeIoWaitMs = 100;
-
-// 带超时的 TCP 连接：非阻塞 connect + poll，避免目标不可达时长时间阻塞
-int connectTcpWithTimeout(const std::string& host, int port, int timeoutMs) {
-    // 使用 getaddrinfo 进行线程安全的地址解析
-    struct addrinfo hints, *result = nullptr;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-
-    int gaiRet = getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &result);
-    if (gaiRet != 0 || !result) {
-        LOG_ERROR("Failed to resolve host: " + host + " - " + std::string(gai_strerror(gaiRet)));
-        return -1;
-    }
-
-    int connectedFd = -1;
-    for (auto* ai = result; ai != nullptr; ai = ai->ai_next) {
-        int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-        if (fd < 0) {
-            continue;
-        }
-        if (setNonBlocking(fd) < 0) {
-            close(fd);
-            continue;
-        }
-
-        int ret = ::connect(fd, ai->ai_addr, ai->ai_addrlen);
-        if (ret < 0 && errno != EINPROGRESS) {
-            close(fd);
-            continue;
-        }
-
-        if (ret < 0) {
-            // 连接进行中，等待可写或超时
-            struct pollfd pfd {fd, POLLOUT, 0};
-            if (poll(&pfd, 1, timeoutMs) <= 0) {
-                close(fd);
-                continue;
-            }
-
-            int error = 0;
-            socklen_t len = sizeof(error);
-            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) < 0 || error != 0) {
-                close(fd);
-                continue;
-            }
-        }
-
-        // 连接成功后恢复阻塞模式，便于后续 libssh 握手
-        int flags = fcntl(fd, F_GETFL, 0);
-        if (flags >= 0) {
-            fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
-        }
-        connectedFd = fd;
-        break;
-    }
-
-    freeaddrinfo(result);
-    return connectedFd;
-}
-
-// 等待 socket 可写，用于 SSH_AGAIN 重试前等待，避免忙轮询
-void waitSocketWritable(int fd, int timeoutMs) {
-    if (fd < 0) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(timeoutMs));
-        return;
-    }
-    struct pollfd pfd {fd, POLLOUT, 0};
-    poll(&pfd, 1, timeoutMs);
-}
-
-// 等待 socket 可读，用于 SSH_AGAIN 重试前等待，避免忙轮询
-void waitSocketReadable(int fd, int timeoutMs) {
-    if (fd < 0) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(timeoutMs));
-        return;
-    }
-    struct pollfd pfd {fd, POLLIN, 0};
-    poll(&pfd, 1, timeoutMs);
-}
 
 std::string sanitizeRecentAssetFileComponent(const std::string& value) {
     std::string sanitized;
@@ -189,6 +107,9 @@ bool verifyOrTrustTargetHostKey(ssh_session session,
     }
 
     const auto securityConfig = ConfigManager::getInstance().getServerConfig().security;
+    static std::mutex enrollmentLock;
+    std::unique_lock<std::mutex> lock(enrollmentLock, std::defer_lock);
+    if (securityConfig.targetHostKeyTrustOnFirstUse) lock.lock();
     const int knownHostState = ssh_session_is_known_server(session);
     if (knownHostState == SSH_KNOWN_HOSTS_OK) {
         return true;
@@ -257,721 +178,531 @@ std::string sanitizeTmuxComponent(const std::string& value) {
 
 } // namespace
 
-// ============================================
-// SSHClient 实现
-// ============================================
+namespace {
+using namespace std::chrono_literals;
 
-SSHClient::SSHClient()
-    : sockFd_(-1)
-    , session_(nullptr)
-    , channel_(nullptr)
-    , connected_(false) {
+size_t menuIndex(std::string_view text, size_t count) {
+    size_t number = 0;
+    if (text.empty()) return count;
+    auto end = text.data() + text.size();
+    auto parsed = std::from_chars(text.data(), end, number);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || !number || number > count) return count;
+    return number - 1;
 }
 
-SSHClient::~SSHClient() {
-    disconnect();
+std::string lower(std::string value) {
+    for (auto& ch : value) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return value;
 }
 
-bool SSHClient::connect(const std::string& host, int port,
-                        const std::string& username,
-                        const std::string& password,
-                        const std::string& privateKey) {
-    // 非阻塞 connect + poll 超时，避免目标黑洞时线程长时间挂起
-    int connectedFd = connectTcpWithTimeout(host, port, kTargetConnectTimeoutMs);
-    if (connectedFd < 0) {
-        LOG_ERROR("Failed to connect to " + host + ":" + std::to_string(port));
-        return false;
-    }
+void wipe(std::string& value) {
+    if (!value.empty()) OPENSSL_cleanse(value.data(), value.size());
+    value.clear();
+}
+}  // namespace
 
-    sockFd_ = connectedFd;
-    return connectWithSocket(sockFd_, host, port, username, password, privateKey);
+std::vector<AssetInfo> selectAssets(const std::string& input,
+                                    const std::vector<AssetInfo>& assets, bool direct) {
+    if (input.empty()) return {};
+    const bool byName = input.front() == '=';
+    const std::string query = byName ? input.substr(1) : input;
+    if (query.empty()) return {};
+    if (!byName && !direct && query.find_first_not_of("0123456789") == std::string::npos) {
+        const auto i = menuIndex(query, assets.size());
+        if (i < assets.size()) return {assets[i]};
+        return {};
+    }
+    std::vector<AssetInfo> result;
+    const auto needle = lower(query);
+    for (const auto& asset : assets) {
+        if ((!byName && query == asset.id) || lower(asset.hostname) == needle)
+            result.push_back(asset);
+    }
+    if (direct || byName || !result.empty()) return result;
+    for (const auto& asset : assets) {
+        auto host = lower(asset.hostname);
+        if (needle[0] == '^' ? host.rfind(needle.substr(1), 0) == 0 :
+            needle[0] == '$' ? host.size() >= needle.size() - 1 &&
+                                host.compare(host.size() - (needle.size() - 1),
+                                             needle.size() - 1, needle.substr(1)) == 0 :
+                                host.find(needle) != std::string::npos)
+            result.push_back(asset);
+    }
+    return result;
 }
 
-bool SSHClient::connectWithSocket(int connectedSockFd,
-                                  const std::string& host, int port,
-                                  const std::string& username,
-                                  const std::string& password,
-                                  const std::string& privateKey) {
-    if (connectedSockFd < 0) {
-        LOG_ERROR("Invalid socket fd for SSH connection");
-        return false;
+// Only a connected TCP socket crosses threads. Both libssh handles and all
+// channel state stay on the accepting reactor shard.
+struct InteractiveSession::Dial {
+    int event = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    std::atomic<int> fd{-1};
+    std::atomic<bool> cancelled{false};
+    ~Dial() {
+        int pending = fd.exchange(-1);
+        if (pending >= 0) ::close(pending);
+        if (event >= 0) ::close(event);
     }
+    void complete(int connected) {
+        fd.store(connected);
+        uint64_t one = 1;
+        while (::write(event, &one, sizeof(one)) < 0 && errno == EINTR) {}
+    }
+};
 
-    if (sockFd_ >= 0 && sockFd_ != connectedSockFd) {
-        closeSocket(sockFd_);
-    }
-
-    sockFd_ = connectedSockFd;
-    host_ = host;
-    port_ = port;
-    username_ = username;
-
-    // libssh 握手阶段默认使用阻塞 socket，避免握手失败
-    int flags = fcntl(sockFd_, F_GETFL, 0);
-    if (flags >= 0 && (flags & O_NONBLOCK)) {
-        fcntl(sockFd_, F_SETFL, flags & ~O_NONBLOCK);
-    }
-
-    // 创建 libssh 会话
-    session_ = ssh_new();
-    if (!session_) {
-        LOG_ERROR("Failed to create libssh session");
-        closeSocket(sockFd_);
-        return false;
-    }
-    
-    // 设置选项
-    ssh_options_set(session_, SSH_OPTIONS_HOST, host.c_str());
-    ssh_options_set(session_, SSH_OPTIONS_USER, username.c_str());
-    ssh_options_set(session_, SSH_OPTIONS_PORT, &port);
-    const auto securityConfig = ConfigManager::getInstance().getServerConfig().security;
-    if (!securityConfig.targetKnownHostsFile.empty()) {
-        ensureKnownHostsParentDir(securityConfig.targetKnownHostsFile);
-        ssh_options_set(session_, SSH_OPTIONS_KNOWNHOSTS,
-                        securityConfig.targetKnownHostsFile.c_str());
-    }
-    
-    // 设置 socket
-    ssh_options_set(session_, SSH_OPTIONS_FD, &sockFd_);
-    
-    // 执行握手
-    int ret = ssh_connect(session_);
-    if (ret != SSH_OK) {
-        LOG_ERROR("SSH handshake failed: " + std::string(ssh_get_error(session_)));
-        disconnect();
-        return false;
-    }
-
-    if (!verifyOrTrustTargetHostKey(session_, host, port)) {
-        disconnect();
-        return false;
-    }
-    
-    // 认证
-    if (!privateKey.empty()) {
-        ssh_key privKey = nullptr;
-        ret = ssh_pki_import_privkey_file(privateKey.c_str(), 
-                                           password.empty() ? nullptr : password.c_str(),
-                                           nullptr, nullptr, &privKey);
-        if (ret != SSH_OK) {
-            LOG_ERROR("Failed to import private key: " + std::string(ssh_get_error(session_)));
-            disconnect();
-            return false;
+struct InteractiveSession::Target {
+    enum Phase { Connect, Auth, Open, Pty, Shell, Ready } phase = Connect;
+    int fd = -1;
+    ssh_session session = nullptr;
+    ssh_key key = nullptr;
+    ssh_channel channel = nullptr;
+    std::string host, command, pending;
+    bool sentEof = false;
+    Clock::time_point blocked{};
+    ~Target() {
+        if (channel) {
+            ssh_channel_close(channel);
+            ssh_channel_free(channel);
         }
-        ret = ssh_userauth_publickey(session_, nullptr, privKey);
-        ssh_key_free(privKey);
-    } else if (!password.empty()) {
-        ret = ssh_userauth_password(session_, nullptr, password.c_str());
-    } else {
-        // 没有提供认证方法，尝试使用 SSH agent 或默认密钥
-        ret = ssh_userauth_publickey_auto(session_, nullptr, nullptr);
-        if (ret != SSH_OK) {
-            LOG_ERROR("No authentication method provided and SSH agent authentication failed");
-            disconnect();
-            return false;
+        if (key) ssh_key_free(key);
+        if (session) {
+            ssh_disconnect(session);
+            ssh_free(session);
         }
+        if (fd >= 0) ::close(fd);  // SSH_OPTIONS_FD stays caller-owned
     }
-    
-    if (ret != SSH_OK) {
-        LOG_ERROR("Authentication failed: " + std::string(ssh_get_error(session_)));
-        disconnect();
-        return false;
+    void arm(Interest& io, bool read = true) const {
+        uint32_t mask = read ? EPOLLIN : 0u;
+        if (ssh_get_poll_flags(session) & SSH_WRITE_PENDING) mask |= EPOLLOUT;
+        io.watch(fd, mask);
     }
-    
-    connected_ = true;
-    LOG_INFO("SSHClient connected to " + host + ":" + std::to_string(port));
-    return true;
-}
+};
 
-void SSHClient::disconnect() {
-    if (channel_) {
-        ssh_channel_close(channel_);
-        ssh_channel_free(channel_);
-        channel_ = nullptr;
+InteractiveSession::InteractiveSession(SSHConnection& connection, SSHServer& server,
+                                       std::string direct)
+    : user_(connection), server_(server), assetManager_(server.getAssetManager()),
+      username_(connection.getUsername()), directTarget_(std::move(direct)) {
+    if (directTarget_.empty()) {
+        if (const char* env = std::getenv("JUMP_TARGET")) directTarget_ = env;
     }
-    
-    if (session_) {
-        ssh_disconnect(session_);
-        ssh_free(session_);
-        session_ = nullptr;
-    }
-    
-    closeSocket(sockFd_);
-    connected_ = false;
-    
-    LOG_INFO("SSHClient disconnected");
-}
-
-bool SSHClient::requestPty(const std::string& term, int cols, int rows) {
-    if (!connected_ || !session_) {
-        return false;
-    }
-    
-    channel_ = ssh_channel_new(session_);
-    if (!channel_) {
-        LOG_ERROR("Failed to create channel");
-        return false;
-    }
-    
-    int ret = ssh_channel_open_session(channel_);
-    if (ret != SSH_OK) {
-        LOG_ERROR("Failed to open channel session: " + std::string(ssh_get_error(session_)));
-        ssh_channel_free(channel_);
-        channel_ = nullptr;
-        return false;
-    }
-    
-    ret = ssh_channel_request_pty_size(channel_, term.c_str(), cols, rows);
-    if (ret != SSH_OK) {
-        LOG_ERROR("Failed to request PTY: " + std::string(ssh_get_error(session_)));
-        ssh_channel_close(channel_);
-        ssh_channel_free(channel_);
-        channel_ = nullptr;
-        return false;
-    }
-    
-    return true;
-}
-
-bool SSHClient::openShell() {
-    if (!channel_) {
-        return false;
-    }
-    
-    int ret = ssh_channel_request_shell(channel_);
-    if (ret != SSH_OK) {
-        LOG_ERROR("Failed to open shell: " + std::string(ssh_get_error(session_)));
-        return false;
-    }
-    
-    return true;
-}
-
-bool SSHClient::executeInteractiveCommand(const std::string& command) {
-    if (!channel_ || command.empty()) {
-        return false;
-    }
-
-    int ret = ssh_channel_request_exec(channel_, command.c_str());
-    if (ret != SSH_OK) {
-        LOG_ERROR("Failed to execute interactive command: " + std::string(ssh_get_error(session_)));
-        return false;
-    }
-
-    return true;
-}
-
-bool SSHClient::executeCommand(const std::string& command, std::string& output, int* exitStatus) {
-    output.clear();
-    if (exitStatus) {
-        *exitStatus = -1;
-    }
-    if (!connected_ || !session_) {
-        return false;
-    }
-
-    ssh_channel execChannel = ssh_channel_new(session_);
-    if (!execChannel) {
-        return false;
-    }
-    if (ssh_channel_open_session(execChannel) != SSH_OK) {
-        ssh_channel_free(execChannel);
-        return false;
-    }
-    if (ssh_channel_request_exec(execChannel, command.c_str()) != SSH_OK) {
-        ssh_channel_close(execChannel);
-        ssh_channel_free(execChannel);
-        return false;
-    }
-
-    char buffer[DEFAULT_BUFFER_SIZE];
-    while (true) {
-        int n = ssh_channel_read(execChannel, buffer, sizeof(buffer), 0);
-        if (n > 0) {
-            output.append(buffer, n);
-            continue;
-        }
-        if (n == 0) {
-            break;
-        }
-        if (n == SSH_AGAIN) {
-            waitSocketReadable(getFd(), kBridgeIoWaitMs);
-            continue;
-        }
-        break;
-    }
-
-    if (exitStatus) {
-        if (ssh_channel_get_exit_status(execChannel) >= 0) {
-            *exitStatus = ssh_channel_get_exit_status(execChannel);
-        }
-    }
-
-    ssh_channel_send_eof(execChannel);
-    ssh_channel_close(execChannel);
-    ssh_channel_free(execChannel);
-    return true;
-}
-
-int SSHClient::write(const char* data, size_t len) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!channel_) {
-        return -1;
-    }
-
-    int ret = ssh_channel_write(channel_, data, len);
-    if (ret < 0 && ret != SSH_AGAIN) {
-        LOG_ERROR("Write to channel failed: " + std::to_string(ret));
-    }
-    return ret;
-}
-
-int SSHClient::read(char* buffer, size_t len) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!channel_) {
-        return -1;
-    }
-
-    // 使用带超时的读取（等待而非忙轮询），在非阻塞模式下更可靠
-    int ret = ssh_channel_read_timeout(channel_, buffer, len, 0, kBridgeIoWaitMs);
-    if (ret < 0 && ret != SSH_AGAIN) {
-        LOG_ERROR("Read from channel failed: " + std::to_string(ret));
-    }
-    return ret;
-}
-
-bool SSHClient::isChannelEof() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return channel_ && ssh_channel_is_eof(channel_);
-}
-
-void SSHClient::sendChannelEof() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (channel_) {
-        ssh_channel_send_eof(channel_);
-    }
-}
-
-int SSHClient::onRead() {
-    char buffer[DEFAULT_BUFFER_SIZE];
-    int n = read(buffer, sizeof(buffer));
-    if (n > 0) {
-        readBuffer_.append(buffer, n);
-    }
-    return n;
-}
-
-int SSHClient::onWrite() {
-    return 0;
-}
-
-void SSHClient::onError() {
-    LOG_ERROR("SSHClient error");
-    disconnect();
-}
-
-void SSHClient::onClose() {
-    LOG_INFO("SSHClient closed");
-    disconnect();
-}
-
-void SSHClient::setNonBlockingMode() {
-    if (sockFd_ >= 0) {
-        setNonBlocking(sockFd_);
-    }
-    if (session_) {
-        ssh_set_blocking(session_, 0);
-    }
-}
-
-// ============================================
-// DataBridge 实现
-// ============================================
-
-DataBridge::DataBridge(std::shared_ptr<SSHConnection> userConn,
-                       std::shared_ptr<SSHClient> targetClient,
-                       std::shared_ptr<SessionRecorder> recorder)
-    : userConn_(userConn)
-    , targetClient_(targetClient)
-    , recorder_(recorder)
-    , running_(false) {
-}
-
-DataBridge::~DataBridge() {
-    stop();
-}
-
-void DataBridge::start() {
-    activeDirections_ = 2;
-    running_ = true;
-
-    userToTargetThread_ = std::thread(&DataBridge::userToTargetLoop, this);
-    targetToUserThread_ = std::thread(&DataBridge::targetToUserLoop, this);
-
-    LOG_INFO("DataBridge started");
-}
-
-void DataBridge::stop() {
-    running_ = false;
-    
-    if (userToTargetThread_.joinable()) {
-        userToTargetThread_.join();
-    }
-    if (targetToUserThread_.joinable()) {
-        targetToUserThread_.join();
-    }
-    
-    LOG_INFO("DataBridge stopped");
-}
-
-void DataBridge::userToTargetLoop() {
-    char buffer[DEFAULT_BUFFER_SIZE];
-
-    while (running_) {
-        if (!userConn_->hasSession() || !userConn_->hasChannel()) {
-            break;
-        }
-
-        // 检查 channel 是否仍然打开
-        if (!userConn_->isChannelOpen()) {
-            break;
-        }
-
-        // 带超时等待的读取，避免 1ms 忙轮询
-        int n = userConn_->readChannel(buffer, sizeof(buffer), kBridgeIoWaitMs);
-        if (n > 0) {
-            if (recorder_) {
-                recorder_->record(SessionRecorder::Direction::USER_INPUT, buffer, n);
-            }
-            int written = 0;
-            while (written < n) {
-                int ret = targetClient_->write(buffer + written, n - written);
-                if (ret > 0) {
-                    written += ret;
-                } else if (ret != SSH_AGAIN) {
-                    LOG_ERROR("Failed to write to target");
-                    running_ = false;
-                    break;
-                } else {
-                    // 等待目标 socket 可写后再重试，避免忙轮询
-                    waitSocketWritable(targetClient_->getFd(), kBridgeIoWaitMs);
-                }
-            }
-        } else if (n < 0 && n != SSH_AGAIN) {
-            LOG_ERROR("Read from user failed: " + std::to_string(n));
-            break;
-        }
-
-        // n == 0 时需要检查是否 EOF（否则只是读超时，直接继续循环）
-        if (n == 0 && userConn_->isChannelEof()) {
-            // 用户侧 EOF：向目标传播半关闭，目标到用户方向继续转发剩余数据
-            LOG_INFO("User channel EOF, forwarding half-close to target");
-            targetClient_->sendChannelEof();
-            break;
-        }
-    }
-
-    // 本方向结束；两个方向都结束后整体停止
-    if (--activeDirections_ <= 0) {
-        running_ = false;
-    }
-}
-
-void DataBridge::targetToUserLoop() {
-    char buffer[DEFAULT_BUFFER_SIZE];
-
-    while (running_) {
-        int n = targetClient_->read(buffer, sizeof(buffer));
-        if (n > 0) {
-            if (recorder_) {
-                recorder_->record(SessionRecorder::Direction::SERVER_OUTPUT, buffer, n);
-            }
-            if (!userConn_->hasSession() || !userConn_->hasChannel()) {
-                break;
-            }
-
-            // 检查 channel 是否仍然打开
-            if (!userConn_->isChannelOpen()) {
-                break;
-            }
-
-            int written = 0;
-            while (written < n) {
-                int ret = userConn_->writeChannel(buffer + written, n - written);
-                if (ret > 0) {
-                    written += ret;
-                } else if (ret != SSH_AGAIN) {
-                    LOG_ERROR("Failed to write to user");
-                    running_ = false;
-                    break;
-                } else {
-                    // 等待用户连接 socket 可写后再重试，避免忙轮询
-                    ssh_session userSession = userConn_->getSession();
-                    waitSocketWritable(userSession ? ssh_get_fd(userSession) : -1,
-                                       kBridgeIoWaitMs);
-                }
-            }
-        } else if (n < 0 && n != SSH_AGAIN) {
-            LOG_ERROR("Read from target failed: " + std::to_string(n));
-            break;
-        }
-
-        // n == 0 时需要检查是否 EOF（否则只是读超时，直接继续循环）
-        if (n == 0 && targetClient_->isChannelEof()) {
-            // 目标侧 EOF（如对端执行了 exit）：向用户传播半关闭，
-            // 用户到目标方向继续转发直至其也结束
-            LOG_INFO("Target channel EOF, forwarding half-close to user");
-            userConn_->sendChannelEof();
-            break;
-        }
-    }
-
-    // 本方向结束；两个方向都结束后整体停止
-    if (--activeDirections_ <= 0) {
-        running_ = false;
-    }
-}
-
-// ============================================
-// InteractiveSession 实现
-// ============================================
-
-InteractiveSession::InteractiveSession(std::shared_ptr<SSHConnection> connection,
-                                       SSHServer* server)
-    : connection_(connection)
-    , server_(server)
-    , state_(SessionState::INITIAL)
-    , running_(false)
-    , currentPage_(0) {
 }
 
 InteractiveSession::~InteractiveSession() {
-    stop();
+    if (dial_) dial_->cancelled = true;
+    target_.reset();
+    if (leased_) ConfigManager::getInstance().releaseSession(username_);
+    wipe(line_);
+    wipe(password_);
 }
 
-void InteractiveSession::start() {
-    running_ = true;
-    state_ = SessionState::INITIAL;
-
-    // 获取用户名（先检查连接是否有效）
-    auto conn = connection_.lock();
-    if (!conn) {
-        LOG_ERROR("Connection expired, cannot start session");
-        return;
-    }
-    username_ = conn->getUsername();
-
-    // 获取共享的资产管理器
-    assetManager_ = server_->getAssetManager();
-    if (!assetManager_) {
-        LOG_ERROR("AssetManager not available");
-        return;
-    }
-    
-    // 加载最近访问记录
-    loadRecentAssets();
-    
-    // 尝试直接连接 (命令行参数或环境变量指定)
-    if (tryDirectConnect()) {
-        return;
-    }
-
-    // 尝试接管 tmux 会话（断线重连）
-    if (tryAttachTmuxSession()) {
-        return;
-    }
-    
-    // 进入交互式菜单模式
-    state_ = SessionState::MENU;
-    currentPage_ = 0;
-    clearScreen();
-    showWelcome();
-    
-    // 主循环
-    while (running_ && state_ != SessionState::EXITING) {
-        // 获取用户可访问的资产
-        auto assets = assetManager_->getUserAssets(username_, true);
-
-        if (assets.empty()) {
-            showEmptyAssetMenu();
-
-            // 读取用户输入
-            std::string input = readUserInput();
-
-            // 处理空资产菜单的用户输入
-            if (!handleEmptyMenuSelection(input)) {
-                sendToUser("\r\n\033[31m无效的选项，请重试。\033[0m\r\n");
-                std::this_thread::sleep_for(std::chrono::milliseconds(500));
-            }
-
-            // 如果还在菜单模式，清屏重新显示
-            if (state_ == SessionState::MENU) {
-                clearScreen();
-            }
-            continue;
-        }
-
-        const int totalPages = std::max(1, static_cast<int>(
-            (assets.size() + ASSETS_PER_PAGE - 1) / ASSETS_PER_PAGE));
-        if (currentPage_ >= totalPages) {
-            currentPage_ = totalPages - 1;
-        }
-        if (currentPage_ < 0) {
-            currentPage_ = 0;
-        }
-
-        // 显示资产菜单
-        showAssetMenu(assets, currentPage_);
-        
-        // 读取用户输入
-        std::string input = readUserInput();
-        
-        if (!handleUserSelection(input, assets)) {
-            sendToUser("\r\n\033[90m无效的选项，按回车继续...\033[0m");
-            std::this_thread::sleep_for(std::chrono::seconds(1));
-        }
-        
-        // 如果还在菜单模式，清屏重新显示
-        if (state_ == SessionState::MENU) {
-            clearScreen();
-        }
-    }
-    
-    // 保存最近访问记录
-    saveRecentAssets();
-    
-    // 发送退出消息
-    sendToUser("\r\n\033[90m已退出。\033[0m\r\n");
+void InteractiveSession::sendToUser(const std::string& data) {
+    if (output_.size() + data.size() <= 128 * 1024) output_ += data;
+    else state_ = State::Exit;
 }
 
-void InteractiveSession::stop() {
-    running_ = false;
-    if (currentBridge_) {
-        currentBridge_->stop();
+bool InteractiveSession::flush() {
+    if (output_.empty()) return true;
+    const auto session = ssh_channel_get_session(user_.channel());
+    const int rc = ssh_blocking_flush(session, 0);
+    if (rc == SSH_ERROR) return false;
+    int n = rc == SSH_AGAIN ? 0 : ssh_channel_write(user_.channel(), output_.data(), output_.size());
+    if (n < 0 && n != SSH_AGAIN) return false;
+    if (n > 0) {
+        output_.erase(0, n);
+        user_.activity();
+        blockedSince_ = {};
     }
+    if (!output_.empty() && blockedSince_ == Clock::time_point{}) blockedSince_ = Clock::now();
+    return output_.empty() || Clock::now() - blockedSince_ < 30s;
 }
 
-bool InteractiveSession::tryDirectConnect() {
-    std::string target;
-    
-    // 1. 检查命令行参数 (通过 SSH 原始命令)
-    if (!directTarget_.empty()) {
-        target = directTarget_;
-    }
-    
-    // 2. 检查环境变量
-    if (target.empty()) {
-        const char* envTarget = getenv("JUMP_TARGET");
-        if (envTarget) {
-            target = envTarget;
-        }
-    }
-    
-    if (target.empty()) {
-        return false;
-    }
-    
-    // 尝试查找并连接目标
-    auto assets = assetManager_->getUserAssets(username_, true);
-    auto matches = parseUserInput(target, assets);
+void InteractiveSession::menu() {
+    state_ = State::Menu;
+    choices_.clear();
+    recentAssets_.erase(std::remove_if(recentAssets_.begin(), recentAssets_.end(),
+        [&](const auto& recent) {
+            return !assetManager_->canUserAccess(username_, recent.assetId);
+        }), recentAssets_.end());
+    assets_ = assetManager_->getUserAssets(username_);
+    currentPage_ = std::clamp(currentPage_, 0,
+        std::max(0, (static_cast<int>(assets_.size()) - 1) / ASSETS_PER_PAGE));
+    if (assets_.empty()) showEmptyAssetMenu();
+    else showAssetMenu(assets_, currentPage_);
+}
 
-    // 资产缓存每 5s 定时同步,Agent 刚注册时可能尚未进入缓存;
-    // 直连未命中时强制同步一次再重试,消除"菜单可见但直连找不到"的窗口。
-    if (matches.empty()) {
-        assetManager_->refreshAssets();
-        assets = assetManager_->getUserAssets(username_, true);
-        matches = parseUserInput(target, assets);
-    }
-
-    if (matches.size() == 1) {
-        sendToUser("\r\n正在直接连接到 \033[1;33m" + matches[0].hostname + "\033[0m ...\r\n");
-        if (connectToAsset(matches[0])) {
-            // 等待连接结束（添加超时检查，最多等待 24 小时）
-            auto startTime = std::chrono::steady_clock::now();
-            const auto maxWaitTime = std::chrono::hours(24);
-            while (running_ && state_ == SessionState::FORWARDING) {
-                if (currentBridge_ && !currentBridge_->isRunning()) {
-                    break;
-                }
-                // 检查超时
-                if (std::chrono::steady_clock::now() - startTime > maxWaitTime) {
-                    LOG_WARN("Session timeout after 24 hours, force closing");
-                    break;
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            }
-            return true;
-        }
-    } else if (matches.size() > 1) {
-        sendToUser("\r\n\033[31m找到多个匹配项，请使用更精确的名称:\033[0m\r\n");
-        for (const auto& asset : matches) {
-            sendToUser("  - " + asset.hostname + "\r\n");
-        }
-        sendToUser("\r\n按任意键继续...\r\n");
-        readUserInput();
+void InteractiveSession::select(const std::string& input, bool direct) {
+    std::vector<AssetInfo> matches;
+    if (!input.empty() && input.front() == '@') {
+        auto idx = menuIndex(std::string_view(input).substr(1), recentAssets_.size());
+        if (auto asset = resolveRecentAsset(idx); asset && asset->isOnline &&
+            assetManager_->canUserAccess(username_, asset->id)) matches.push_back(*asset);
     } else {
-        sendToUser("\r\n\033[31m未找到目标: " + target + "\033[0m\r\n");
-        sendToUser("\r\n按任意键继续...\r\n");
-        readUserInput();
+        matches = selectAssets(input, assets_, direct);
     }
-    
-    return false;
+    if (matches.empty() || (direct && matches.size() != 1)) {
+        sendToUser(matches.empty() ? "\r\n没有匹配的授权资产。\r\n" : "\r\n匹配不唯一，请使用明确的资产 ID。\r\n");
+        if (direct) state_ = State::Exit;
+        else menu();
+        return;
+    }
+    const bool exact = input[0] == '@' || input[0] == '=' || input == matches[0].id ||
+                       lower(input) == lower(matches[0].hostname) ||
+                       menuIndex(input, assets_.size()) < assets_.size();
+    if (matches.size() == 1 && (direct || exact)) {
+        begin(matches.front());
+        return;
+    }
+    state_ = State::Choose;
+    choices_ = std::move(matches);
+    if (choices_.size() > 10) choices_.resize(10);
+    for (size_t i = 0; i < choices_.size(); ++i)
+        sendToUser(std::to_string(i + 1) + ". " + choices_[i].hostname + " [" + choices_[i].id + "]\r\n");
+    sendToUser("输入序号确认，回车取消 > ");
 }
 
-bool InteractiveSession::tryAttachTmuxSession() {
-    const auto config = ConfigManager::getInstance().getServerConfig();
-    if (!config.tmux.enabled) {
-        return false;
+void InteractiveSession::processLine(std::string value) {
+    if (state_ == State::Password) {
+        password_.swap(value);
+        state_ = State::Confirm;
+        sendToUser("再次输入新密码 > ");
+        return;
     }
-
-    if (username_.empty()) {
-        return false;
+    if (state_ == State::Confirm) {
+        bool ok = password_ == value &&
+            ConfigManager::getInstance().changeRequiredPassword(username_, oldHash_, password_);
+        wipe(value);
+        wipe(password_);
+        sendToUser(ok ? "密码已更新，请重新登录。\r\n" : "未更新密码，请重新登录后重试。\r\n");
+        state_ = State::Exit;
+        return;
     }
-
-    auto conn = connection_.lock();
-    if (!conn) {
-        return false;
+    if (state_ == State::Choose) {
+        auto i = menuIndex(value, choices_.size());
+        if (i < choices_.size()) begin(choices_[i]);
+        else menu();
+        return;
     }
-
-    if (conn->getClientIp().empty()) {
-        return false;
-    }
-
-    // 仅在用户未显式指定目标时尝试 tmux 接管
-    if (!directTarget_.empty()) {
-        return false;
-    }
-    const char* envTarget = std::getenv("JUMP_TARGET");
-    if (envTarget && envTarget[0] != '\0') {
-        return false;
-    }
-
-    const auto recentList = getRecentAssets(3);
-    if (recentList.empty()) {
-        return false;
-    }
-
-    for (const auto& recent : recentList) {
-        auto assetOpt = assetManager_->getAssetById(recent.assetId);
-        if (!assetOpt) {
-            continue;
+    if (state_ == State::Help) { menu(); return; }
+    if (value == "q" || value == "quit" || value == "exit") {
+        state_ = State::Exit;
+        sendToUser("已退出。\r\n");
+    } else if (value == "h" || value == "help" || value == "?") {
+        state_ = State::Help;
+        showHelp();
+    } else if (value == "n" || value == "next" || value == "p" || value == "prev") {
+        currentPage_ += value[0] == 'n' ? 1 : -1;
+        menu();
+    } else if (value.empty() || value == "r" || value == "refresh" || value == "l" || value == "list") {
+        if (!value.empty()) {
+            sendToUser("正在刷新资产列表...\r\n");
+            assetManager_->refreshAssets();
         }
-        const auto& asset = *assetOpt;
-        if (!asset.isOnline) {
-            continue;
-        }
-        if (!assetManager_->canUserAccess(username_, asset.id)) {
-            continue;
-        }
+        menu();
+    } else select(value, false);
+}
 
-        sendToUser("\r\n\033[90m尝试接管最近会话: " + asset.hostname + " ...\033[0m\r\n");
+void InteractiveSession::begin(const AssetInfo& asset, bool attach) {
+    asset_ = asset;
+    attach_ = attach;
+    const auto perm = assetManager_->getUserPermission(username_);
+    auto& config = ConfigManager::getInstance();
+    const auto security = config.getServerConfig().security;
+    if (!perm || !assetManager_->canUserAccess(username_, asset.id) ||
+        !asset.isOnline || !perm->canAccess(asset.id, asset.hostname))
+        return finish("资产不可用或未授权");
+    if (security.defaultTargetPassword.empty() && security.defaultTargetPrivateKey.empty())
+        return finish("目标凭据未配置");
+    targetUser_ = perm->targetUser.empty() ? security.defaultTargetUser : perm->targetUser;
+    if (!config.acquireSession(username_, asset.id, perm->maxSessions, perm->needApproval))
+        return finish("账户不可用、缺少一次性审批或会话数已达上限");
+    leased_ = true;
+    state_ = State::Dialing;
+    auto cm = server_.getClusterManager();
+    dial_ = std::make_shared<Dial>();
+    auto queuedUntil = Clock::now() + std::chrono::milliseconds(server_.settings().queueTimeoutMs);
+    setupDeadline_ = queuedUntil + 30s;
+    if (!cm || dial_->event < 0 || !server_.getThreadPool()->submit(
+            [cm, job = dial_, asset, queuedUntil] {
+                if (job->cancelled || Clock::now() >= queuedUntil) return job->complete(-1);
+                job->complete(cm->establishForwardConnection(asset.id, asset.getSshPort(),
+                                                            asset.hostname, &job->cancelled));
+            })) return finish("连接队列已满");
+    sendToUser("正在连接到 " + asset.hostname + " ...\r\n");
+}
 
-        if (connectToAsset(asset, true)) {
+void InteractiveSession::finish(const std::string& error) {
+    if (dial_) dial_->cancelled = true;
+    dial_.reset();
+    target_.reset();
+    recorder_.reset();
+    recordingRequired_ = false;
+    if (leased_) ConfigManager::getInstance().releaseSession(username_);
+    leased_ = false;
+    if (!error.empty()) sendToUser("\r\n" + error + "\r\n");
+    if (!directTarget_.empty() || userEof_) state_ = State::Exit;
+    else menu();
+}
+
+// All steps may return SSH_AGAIN. Do not repeat a successful step on resumption.
+bool InteractiveSession::setup(Interest& io) {
+    if (Clock::now() >= setupDeadline_) return false;
+    io.deadline = std::min(io.deadline, setupDeadline_);
+    auto& term = user_.terminal();
+    const auto cfg = ConfigManager::getInstance().getServerConfig();
+    const auto& sec = cfg.security;
+    if (dial_) {
+        uint64_t value;
+        if (::read(dial_->event, &value, sizeof(value)) < 0) {
+            io.watch(dial_->event, EPOLLIN);
             return true;
         }
+        target_ = std::make_unique<Target>();
+        auto& t = *target_;
+        t.fd = dial_->fd.exchange(-1);
+        dial_.reset();
+        if (t.fd < 0 || setNonBlocking(t.fd) < 0) return false;
+        t.session = ssh_new();
+        if (!t.session) return false;
+        t.host = asset_.hostname.empty() ? asset_.ipAddress : asset_.hostname;
+        const int port = asset_.getSshPort();
+        const bool processConfig = false;
+        ssh_set_blocking(t.session, 0);
+        if (ssh_options_set(t.session, SSH_OPTIONS_PROCESS_CONFIG, &processConfig) ||
+            ssh_options_set(t.session, SSH_OPTIONS_HOST, t.host.c_str()) ||
+            ssh_options_set(t.session, SSH_OPTIONS_USER, targetUser_.c_str()) ||
+            ssh_options_set(t.session, SSH_OPTIONS_PORT, &port) ||
+            ssh_options_set(t.session, SSH_OPTIONS_KNOWNHOSTS, sec.targetKnownHostsFile.c_str()) ||
+            ssh_options_set(t.session, SSH_OPTIONS_FD, &t.fd)) return false;
     }
+    auto& t = *target_;
+    for (;;) {
+        int rc = SSH_ERROR;
+        switch (t.phase) {
+        case Target::Connect:
+            rc = ssh_connect(t.session);
+            if (rc == SSH_OK) {
+                if (!verifyOrTrustTargetHostKey(t.session, t.host, asset_.getSshPort())) return false;
+                if (!sec.defaultTargetPrivateKey.empty() &&
+                    ssh_pki_import_privkey_file(sec.defaultTargetPrivateKey.c_str(),
+                        sec.defaultTargetPrivateKeyPassword.c_str(), nullptr, nullptr, &t.key) != SSH_OK)
+                    return false;
+                t.phase = Target::Auth;
+            }
+            break;
+        case Target::Auth:
+            rc = t.key ? ssh_userauth_publickey(t.session, nullptr, t.key)
+                       : ssh_userauth_password(t.session, nullptr, sec.defaultTargetPassword.c_str());
+            if (rc == SSH_AUTH_AGAIN) rc = SSH_AGAIN;
+            else if (rc == SSH_AUTH_SUCCESS) {
+                t.channel = ssh_channel_new(t.session);
+                if (!t.channel) return false;
+                t.phase = Target::Open;
+            } else return false;
+            break;
+        case Target::Open:
+            rc = ssh_channel_open_session(t.channel);
+            if (rc == SSH_OK) t.phase = Target::Pty;
+            break;
+        case Target::Pty:
+            rc = term.requested ? ssh_channel_request_pty_size(t.channel, term.name.c_str(), term.cols, term.rows) : SSH_OK;
+            if (rc == SSH_OK) {
+                term.changed = false;
+                t.phase = Target::Shell;
+                if (cfg.tmux.enabled && term.requested) {
+                    const auto name = sanitizeTmuxComponent(cfg.tmux.sessionPrefix) + "-" +
+                        sanitizeTmuxComponent(username_) + "-" + sanitizeTmuxComponent(asset_.id) +
+                        "-" + sanitizeTmuxComponent(user_.getClientIp());
+                    t.command = "if command -v tmux >/dev/null; then exec tmux new-session -A -s " + name +
+                        (attach_ ? "; else exit 1; fi" : "; else exec \"${SHELL:-/bin/sh}\" -l; fi");
+                }
+                if (cfg.logging.sessionRecording) {
+                    recordInput_ = cfg.logging.recordInput;
+                    recordingRequired_ = cfg.logging.recordingRequired;
+                    recorder_ = std::make_unique<SessionRecorder>();
+                    if (!recorder_->startRecording(cfg.logging.sessionPath, username_, asset_.id, t.host)) {
+                        LOG_WARN("Recording unavailable for asset " + asset_.id);
+                        recorder_.reset();
+                        if (cfg.logging.recordingRequired) return false;
+                    }
+                }
+            }
+            break;
+        case Target::Shell:
+            rc = t.command.empty() ? ssh_channel_request_shell(t.channel)
+                                   : ssh_channel_request_exec(t.channel, t.command.c_str());
+            if (rc == SSH_OK) t.phase = Target::Ready;
+            break;
+        case Target::Ready:
+            connectedOnce_ = true;
+            recordRecentAccess(asset_.id, asset_.hostname);
+            state_ = State::Forward;
+            user_.activity();
+            io.after(0ms);
+            return true;
+        }
+        if (rc == SSH_AGAIN) {
+            t.arm(io);
+            return true;
+        }
+        if (rc != SSH_OK) return false;
+    }
+}
 
-    return false;
+// At most one chunk is outstanding in either direction. Pause the source
+// until its sink accepts the data, including partial writes and zero windows.
+bool InteractiveSession::relay(Interest& io, bool& wantRead) {
+    auto& t = *target_;
+    auto& term = user_.terminal();
+    if (term.requested && term.changed) {
+        int rc = ssh_channel_change_pty_size(t.channel, term.cols, term.rows);
+        if (rc == SSH_ERROR) return false;
+        term.changed = rc == SSH_AGAIN;
+    }
+    char buf[16384];
+    for (int iteration = 0; iteration < 8; ++iteration) {
+        bool progress = false;
+        if (!userEof_ && t.pending.empty()) {
+            int n = ssh_channel_read_nonblocking(user_.channel(), buf, sizeof(buf), 0);
+            if (n > 0) {
+                t.pending.assign(buf, n);
+                user_.activity(n);
+                if (recordInput_ && recorder_) {
+                    recorder_->record(SessionRecorder::Direction::USER_INPUT, buf, n);
+                    if (recordingRequired_ && !recorder_->isRecording()) return false;
+                }
+                progress = true;
+            } else if (n == SSH_EOF || ssh_channel_is_eof(user_.channel())) userEof_ = true;
+            else if (n == SSH_ERROR) return false;
+        }
+        if (!t.pending.empty()) {
+            int rc = ssh_blocking_flush(t.session, 0);
+            if (rc == SSH_ERROR) return false;
+            int n = rc == SSH_AGAIN ? 0 : ssh_channel_write(t.channel, t.pending.data(), t.pending.size());
+            if (n == SSH_ERROR) return false;
+            if (n > 0) {
+                t.pending.erase(0, n);
+                t.blocked = {};
+                progress = true;
+            } else if (t.blocked == Clock::time_point{}) t.blocked = Clock::now();
+        }
+        if (userEof_ && !t.sentEof && t.pending.empty()) {
+            int rc = ssh_channel_send_eof(t.channel);
+            if (rc == SSH_ERROR) return false;
+            t.sentEof = rc == SSH_OK;
+        }
+        if (output_.empty()) {
+            int n = ssh_channel_read_nonblocking(t.channel, buf, sizeof(buf), 0);
+            if (n <= 0 && n != SSH_ERROR) {
+                // A non-PTY shell has a separate stderr stream.
+                const int err = ssh_channel_read_nonblocking(t.channel, buf, sizeof(buf), 1);
+                if (err > 0 || err == SSH_ERROR) n = err;
+            }
+            if (n > 0) {
+                user_.activity(n);
+                if (recorder_) recorder_->record(SessionRecorder::Direction::SERVER_OUTPUT, buf, n);
+                if (recordingRequired_ && (!recorder_ || !recorder_->isRecording())) return false;
+                sendToUser(std::string(buf, n));
+                if (!flush()) return false;
+                progress = true;
+            } else if (n == SSH_EOF || ssh_channel_is_eof(t.channel) || !ssh_channel_is_open(t.channel)) {
+                finish("");
+                io.after(0ms);
+                return true;
+            } else if (n == SSH_ERROR) return false;
+        }
+        if (!progress) break;
+        if (iteration == 7) io.after(0ms);
+    }
+    if (t.blocked != Clock::time_point{} && Clock::now() - t.blocked >= 30s) return false;
+    wantRead = (!userEof_ && t.pending.empty()) || !output_.empty();
+    t.arm(io, output_.empty() || !t.pending.empty());
+    if (!t.pending.empty() || !output_.empty() || term.changed || (userEof_ && !t.sentEof))
+        io.after(20ms);
+    return true;
+}
+
+bool InteractiveSession::advance(Interest& io, bool& wantRead) {
+    const auto channel = user_.channel();
+    if (!ssh_channel_is_open(channel)) return false;
+    if (state_ == State::Initial) {
+        const auto account = ConfigManager::getInstance().getUser(username_);
+        if (!account || !account->enabled || !assetManager_) return false;
+        if (account->mustChangePassword) {
+            if (!user_.terminal().requested || !directTarget_.empty()) {
+                sendToUser("请使用交互式终端登录并修改密码。\r\n");
+                state_ = State::Exit;
+            } else {
+                oldHash_ = account->passwordHash;
+                sendToUser("首次使用需改密，请输入 12 至 256 字节的新密码 > ");
+                state_ = State::Password;
+            }
+        } else {
+            loadRecentAssets();
+            assetManager_->refreshAssets();
+            assets_ = assetManager_->getUserAssets(username_);
+            if (!directTarget_.empty()) select(directTarget_, true);
+            else {
+                if (ConfigManager::getInstance().getServerConfig().tmux.enabled) {
+                    for (const auto& recent : getRecentAssets(3)) {
+                        auto item = assetManager_->getAssetById(recent.assetId);
+                        if (item && item->isOnline && assetManager_->canUserAccess(username_, item->id)) {
+                            begin(*item, true);
+                            break;
+                        }
+                    }
+                }
+                if (state_ == State::Initial) { showWelcome(); menu(); }
+            }
+        }
+    }
+    if (!flush()) return false;
+    if (state_ == State::Dialing) {
+        // Do not consume piped stdin during target setup.
+        wantRead = false;
+        if (!setup(io)) {
+            finish("无法建立目标会话，请检查目标身份、主机密钥与审计目录。");
+            io.after(0ms);
+        }
+    } else if (state_ == State::Forward) {
+        if (!relay(io, wantRead)) return false;
+    } else if (state_ != State::Exit && output_.empty()) {
+        for (int i = 0; i < 256; ++i) {
+            unsigned char c = 0;
+            int n = ssh_channel_read_nonblocking(channel, &c, 1, 0);
+            if (n <= 0) {
+                if (n == SSH_ERROR || n == SSH_EOF || ssh_channel_is_eof(channel)) return false;
+                break;
+            }
+            user_.activity();
+            bool hidden = state_ == State::Password || state_ == State::Confirm;
+            if (c == '\r' || c == '\n') {
+                sendToUser("\r\n");
+                processLine(line_);
+                wipe(line_);
+                io.after(0ms);
+                break;
+            }
+            if (c == 3 || c == 4) return false;
+            if (c == 8 || c == 127) {
+                if (!line_.empty()) {
+                    line_.pop_back();
+                    if (!hidden) sendToUser("\b \b");
+                }
+            } else if (c >= 32) {
+                if (line_.size() >= (hidden ? 256u : 1024u)) return false;
+                line_.push_back(c);
+                if (!hidden) output_.push_back(c);
+            }
+            if (i == 255) io.after(0ms);
+        }
+    }
+    if (!flush()) return false;
+    if (!output_.empty()) io.after(20ms);
+    if (state_ == State::Exit && output_.empty()) {
+        ssh_channel_request_send_exit_status(channel, directTarget_.empty() || connectedOnce_ ? 0 : 1);
+        ssh_channel_send_eof(channel);
+        return false;
+    }
+    return true;
 }
 
 void InteractiveSession::showAssetMenu(const std::vector<AssetInfo>& assets, int page) {
@@ -1048,445 +779,8 @@ void InteractiveSession::showWelcome() {
 }
 
 
-void InteractiveSession::showHelp() {
-    std::string help = R"(
-\033[1;36m快速操作指南\033[0m
-\033[90m\033[0m
-
-  连接方式:
-    \033[33m[序号]\033[0m       直接连接 (如: \033[36m1\033[0m)
-    \033[33m[关键字]\033[0m     模糊搜索 (如: \033[36mweb\033[0m)
-    \033[33m^[前缀]\033[0m      前缀匹配 (如: \033[36m^web\033[0m)
-    \033[33m$后缀\033[0m       后缀匹配 (如: \033[36m$prod\033[0m)
-    \033[33m@[序号]\033[0m      最近访问 (如: \033[36m@1\033[0m)
-
-  快捷命令:
-    \033[33mn/p\033[0m         下一页/上一页
-    \033[33mr\033[0m            刷新资产列表
-    \033[33mh\033[0m            显示帮助
-    \033[33mq\033[0m            退出系统
-
-  连接后:
-    \033[33mexit\033[0m         返回菜单
-    \033[33m~.\033[0m           强制断开
-
-\033[90m按回车键返回...\033[0m
-)";
-    sendToUser(help);
-    readUserInput();
-}
-
 void InteractiveSession::clearScreen() {
     sendToUser("\033[2J\033[H");
-}
-
-std::string InteractiveSession::readUserInput() {
-    auto conn = connection_.lock();
-    if (!conn) {
-        return "";
-    }
-    
-    char buffer[256];
-    std::string input;
-    
-    while (running_) {
-        if (!conn->hasChannel()) {
-            break;
-        }
-
-        int n = conn->readChannel(buffer, sizeof(buffer), 10);
-        if (n > 0) {
-            for (int i = 0; i < n; i++) {
-                char c = buffer[i];
-                
-                // 处理退格
-                if (c == '\b' || c == 127) {
-                    if (!input.empty()) {
-                        input.pop_back();
-                        sendToUser("\b \b");
-                    }
-                    continue;
-                }
-                
-                // 处理回车
-                if (c == '\r' || c == '\n') {
-                    sendToUser("\r\n");
-                    return input;
-                }
-                
-                // 处理 Ctrl+C
-                if (c == 3) {
-                    return "^C";
-                }
-                
-                // 普通字符
-                if (c >= 32 && c < 127) {
-                    input += c;
-                    std::string echo(1, c);
-                    sendToUser(echo);
-                }
-            }
-        } else if (n < 0 && n != SSH_AGAIN) {
-            break;
-        }
-        
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    
-    return input;
-}
-
-bool InteractiveSession::handleUserSelection(const std::string& input, 
-                                              const std::vector<AssetInfo>& assets) {
-    if (input.empty() || input == "^C") {
-        return false;
-    }
-    
-    // 处理特殊命令
-    if (input == "q" || input == "quit" || input == "exit") {
-        state_ = SessionState::EXITING;
-        return true;
-    }
-    
-    if (input == "r" || input == "refresh" || input == "l" || input == "list") {
-        assetManager_->refreshAssets();
-        return true;
-    }
-
-    if (input == "n" || input == "next") {
-        if (!assets.empty()) {
-            const int totalPages = std::max(1, static_cast<int>(
-                (assets.size() + ASSETS_PER_PAGE - 1) / ASSETS_PER_PAGE));
-            if (currentPage_ < totalPages - 1) {
-                currentPage_++;
-            }
-        }
-        return true;
-    }
-
-    if (input == "p" || input == "prev") {
-        if (currentPage_ > 0) {
-            currentPage_--;
-        }
-        return true;
-    }
-    
-    if (input == "h" || input == "help" || input == "?") {
-        clearScreen();
-        showHelp();
-        return true;
-    }
-    
-    // 解析输入，获取匹配的资产
-    auto matches = parseUserInput(input, assets);
-    
-    if (matches.empty()) {
-        return false;
-    }
-    
-    if (matches.size() == 1) {
-        return connectToAsset(matches[0]);
-    } else {
-        // 多个匹配，显示列表让用户选择
-        sendToUser("\r\n找到多个匹配项:\r\n");
-        const size_t displayCount = std::min<size_t>(10, matches.size());
-        for (size_t i = 0; i < displayCount; i++) {
-            sendToUser("  " + std::to_string(i + 1) + ". " + matches[i].hostname + 
-                      " (" + matches[i].ipAddress + ")\r\n");
-        }
-        sendToUser("\r\n请输入序号选择 (1-" + std::to_string(displayCount) + ", 回车取消): ");
-        const std::string choice = readUserInput();
-        if (choice.empty() || choice == "^C") {
-            return true;
-        }
-
-        try {
-            const int idx = std::stoi(choice);
-            if (idx >= 1 && idx <= static_cast<int>(displayCount)) {
-                return connectToAsset(matches[static_cast<size_t>(idx - 1)]);
-            }
-        } catch (...) {
-        }
-        return false;
-    }
-}
-
-std::vector<AssetInfo> InteractiveSession::parseUserInput(const std::string& input, 
-                                                           const std::vector<AssetInfo>& assets) {
-    std::vector<AssetInfo> matches;
-    
-    // 检查是否是最近访问快捷方式 (@1, @2, ...)
-    if (!input.empty() && input[0] == '@') {
-        try {
-            int idx = std::stoi(input.substr(1)) - 1;
-            if (idx >= 0) {
-                auto asset = resolveRecentAsset(static_cast<size_t>(idx));
-                if (asset && assetManager_->canUserAccess(username_, asset->id)) {
-                    matches.push_back(*asset);
-                }
-            }
-        } catch (...) {
-            // 忽略解析错误
-        }
-        return matches;
-    }
-    
-    // 尝试解析为数字序号
-    try {
-        int index = std::stoi(input);
-        if (index >= 1 && index <= static_cast<int>(assets.size())) {
-            matches.push_back(assets[index - 1]);
-            return matches;
-        }
-    } catch (...) {
-        // 不是数字，继续按主机名搜索
-    }
-    
-    // 检查是否是前缀匹配 (^web)
-    if (!input.empty() && input[0] == '^') {
-        std::string prefix = input.substr(1);
-        std::string lowerPrefix = prefix;
-        std::transform(lowerPrefix.begin(), lowerPrefix.end(), lowerPrefix.begin(), ::tolower);
-        
-        for (const auto& asset : assets) {
-            std::string lowerHostname = asset.hostname;
-            std::transform(lowerHostname.begin(), lowerHostname.end(), lowerHostname.begin(), ::tolower);
-            
-            if (lowerHostname.find(lowerPrefix) == 0) {
-                matches.push_back(asset);
-            }
-        }
-        return matches;
-    }
-    
-    // 检查是否是后缀匹配 ($prod)
-    if (!input.empty() && input[0] == '$') {
-        std::string suffix = input.substr(1);
-        std::string lowerSuffix = suffix;
-        std::transform(lowerSuffix.begin(), lowerSuffix.end(), lowerSuffix.begin(), ::tolower);
-        
-        for (const auto& asset : assets) {
-            std::string lowerHostname = asset.hostname;
-            std::transform(lowerHostname.begin(), lowerHostname.end(), lowerHostname.begin(), ::tolower);
-            
-            if (lowerHostname.size() >= lowerSuffix.size() &&
-                lowerHostname.compare(lowerHostname.size() - lowerSuffix.size(), 
-                                      lowerSuffix.size(), lowerSuffix) == 0) {
-                matches.push_back(asset);
-            }
-        }
-        return matches;
-    }
-    
-    // 按主机名模糊搜索 (不区分大小写)
-    std::string lowerInput = input;
-    std::transform(lowerInput.begin(), lowerInput.end(), lowerInput.begin(), ::tolower);
-    
-    for (const auto& asset : assets) {
-        std::string lowerHostname = asset.hostname;
-        std::transform(lowerHostname.begin(), lowerHostname.end(), lowerHostname.begin(), ::tolower);
-        
-        if (lowerHostname.find(lowerInput) != std::string::npos) {
-            matches.push_back(asset);
-        }
-    }
-    
-    return matches;
-}
-
-bool InteractiveSession::connectToAsset(const AssetInfo& asset, bool requireTmux) {
-    state_ = SessionState::CONNECTING;
-    
-    sendToUser("\r\n正在连接到 \033[1;33m" + asset.hostname + "\033[0m (" + asset.ipAddress + ")...\r\n");
-    
-    // 创建 SSH 客户端连接目标
-    auto targetClient = std::make_shared<SSHClient>();
-    
-    std::string targetHost = asset.ipAddress.empty() ? asset.hostname : asset.ipAddress;
-    int targetPort = asset.getSshPort();
-
-    // 从配置获取目标连接凭据
-    auto& configManager = ConfigManager::getInstance();
-    const auto securityConfig = configManager.getServerConfig().security;
-    if (securityConfig.defaultTargetUser.empty()) {
-        sendToUser("\r\n\033[31m连接失败: 未配置默认目标用户，请使用 --default-target-user 指定\033[0m\r\n");
-        state_ = SessionState::MENU;
-        return false;
-    }
-    std::string targetUser = securityConfig.defaultTargetUser;
-    std::string targetPassword = securityConfig.defaultTargetPassword;
-    std::string targetPrivateKey = securityConfig.defaultTargetPrivateKey;
-    int forwardFd = -1;
-
-    // 检查凭据配置
-    if (targetPassword.empty() && targetPrivateKey.empty()) {
-        sendToUser("\r\n\033[31m连接失败: 未配置目标连接凭据，请检查服务器配置\033[0m\r\n");
-        state_ = SessionState::MENU;
-        return false;
-    }
-
-    // 优先尝试通过 Agent 回拨建立 NAT 穿透连接
-    if (server_ && server_->getClusterManager()) {
-        forwardFd = server_->getClusterManager()->establishForwardConnection(asset.id, targetPort);
-        if (forwardFd >= 0) {
-            sendToUser("\033[90m已建立 Agent 回拨通道，正在进行 SSH 握手...\033[0m\r\n");
-            std::string logicalHost = asset.hostname.empty() ? targetHost : asset.hostname;
-            if (!targetClient->connectWithSocket(forwardFd, logicalHost, targetPort,
-                                                 targetUser, targetPassword, targetPrivateKey)) {
-                forwardFd = -1;
-                LOG_WARN("SSH handshake over reverse tunnel failed, fallback to direct connect: " + asset.hostname);
-            } else {
-                LOG_INFO("Connected via reverse tunnel: " + asset.hostname);
-            }
-        }
-    }
-
-    // NAT 通道失败时回退到直连模式（兼容已有非 NAT 场景）
-    if (!targetClient->isConnected() &&
-        !targetClient->connect(targetHost, targetPort, targetUser, targetPassword, targetPrivateKey)) {
-        sendToUser("\r\n\033[31m连接失败: 无法连接到 " + asset.hostname + "\033[0m\r\n");
-        state_ = SessionState::MENU;
-        return false;
-    }
-    
-    const auto config = ConfigManager::getInstance().getServerConfig();
-
-    // 启动会话录制（如果启用）
-    std::shared_ptr<SessionRecorder> recorder;
-    if (config.logging.sessionRecording && !config.logging.sessionPath.empty()) {
-        recorder = std::make_shared<SessionRecorder>();
-        if (!recorder->startRecording(config.logging.sessionPath, username_, asset.id, asset.hostname)) {
-            LOG_WARN("Failed to start session recording for user " + username_ +
-                     " on asset " + asset.hostname);
-            recorder.reset();
-        }
-    }
-
-    bool useTmux = false;
-    std::string tmuxSessionName;
-    if (config.tmux.enabled) {
-        auto conn = connection_.lock();
-        if (conn) {
-            const std::string prefix = sanitizeTmuxComponent(config.tmux.sessionPrefix);
-            const std::string safeUser = sanitizeTmuxComponent(username_);
-            const std::string safeAsset = sanitizeTmuxComponent(asset.id.empty() ? asset.hostname : asset.id);
-            const std::string safeIp = sanitizeTmuxComponent(conn->getClientIp());
-            tmuxSessionName = prefix + "-" + safeUser + "-" + safeAsset + "-" + safeIp;
-            useTmux = true;
-        }
-    }
-
-    if (useTmux) {
-        int exitStatus = -1;
-        std::string tmuxCheckOutput;
-        if (!targetClient->executeCommand("command -v tmux", tmuxCheckOutput, &exitStatus) ||
-            exitStatus != 0) {
-            if (requireTmux) {
-                sendToUser("\r\n\033[33m无法接管: 目标主机未安装 tmux\033[0m\r\n");
-                targetClient->disconnect();
-                state_ = SessionState::MENU;
-                return false;
-            }
-
-            sendToUser("\r\n\033[33m目标主机未安装 tmux，已降级为普通 Shell 会话\033[0m\r\n");
-            LOG_WARN("Tmux enabled but not installed on target, fallback to shell: " + asset.hostname);
-            useTmux = false;
-        }
-    }
-
-    // 请求 PTY
-    if (!targetClient->requestPty("xterm", 80, 24)) {
-        sendToUser("\r\n\033[31m连接失败: 无法分配终端\033[0m\r\n");
-        targetClient->disconnect();
-        state_ = SessionState::MENU;
-        return false;
-    }
-
-    if (useTmux) {
-        const std::string tmuxCmd = "exec tmux new-session -A -s " + tmuxSessionName;
-        if (!targetClient->executeInteractiveCommand(tmuxCmd)) {
-            sendToUser("\r\n\033[31m连接失败: 无法启动 tmux 会话\033[0m\r\n");
-            targetClient->disconnect();
-            state_ = SessionState::MENU;
-            return false;
-        }
-        LOG_INFO("Started tmux session on target: " + tmuxSessionName);
-    } else if (!targetClient->openShell()) {
-        sendToUser("\r\n\033[31m连接失败: 无法打开 Shell\033[0m\r\n");
-        targetClient->disconnect();
-        state_ = SessionState::MENU;
-        return false;
-    }
-
-    // 设置非阻塞模式（对 DataBridge 很重要！）
-    targetClient->setNonBlockingMode();
-
-    sendToUser("\033[32m连接成功！正在建立会话...\033[0m\r\n\r\n");
-
-    // 清屏，准备直接转发
-    clearScreen();
-
-    // 记录最近访问
-    recordRecentAccess(asset.id, asset.hostname);
-
-    // 创建数据桥接
-    currentBridge_ = std::make_shared<DataBridge>(connection_.lock(), targetClient, recorder);
-    currentBridge_->start();
-
-    state_ = SessionState::FORWARDING;
-
-    LOG_INFO("User " + username_ + " connected to asset " + asset.hostname);
-
-    // 等待桥接结束（添加超时检查，最多等待 24 小时）
-    auto startTime = std::chrono::steady_clock::now();
-    const auto maxWaitTime = std::chrono::hours(24);
-    while (running_ && state_ == SessionState::FORWARDING) {
-        if (!currentBridge_->isRunning()) {
-            break;
-        }
-        // 检查超时
-        if (std::chrono::steady_clock::now() - startTime > maxWaitTime) {
-            LOG_WARN("Session timeout after 24 hours, force closing");
-            break;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    }
-
-    // 断开目标连接
-    targetClient->disconnect();
-
-    // 连接结束，返回菜单
-    state_ = SessionState::MENU;
-    currentBridge_.reset();
-
-    // 重新显示菜单
-    clearScreen();
-    showWelcome();
-
-    return true;
-}
-
-void InteractiveSession::sendToUser(const std::string& data) {
-    auto conn = connection_.lock();
-    if (!conn) {
-        return;
-    }
-
-    if (!conn->hasChannel()) {
-        return;
-    }
-
-    size_t written = 0;
-    while (written < data.length()) {
-        int ret = conn->writeChannel(data.c_str() + written, data.length() - written);
-        if (ret > 0) {
-            written += ret;
-        } else if (ret == SSH_AGAIN) {
-            waitSocketWritable(ssh_get_fd(conn->getSession()), kBridgeIoWaitMs);
-        } else if (ret != SSH_AGAIN) {
-            break;
-        }
-    }
 }
 
 void InteractiveSession::recordRecentAccess(const std::string& assetId, const std::string& hostname) {
@@ -1659,7 +953,7 @@ void InteractiveSession::saveRecentAssets() {
         });
     }
 
-    const fs::path tempPath = path.string() + ".tmp." + std::to_string(::getpid());
+    const fs::path tempPath = path.string() + ".tmp." + generateUUID();
     std::ofstream file(tempPath, std::ios::out | std::ios::trunc);
     if (!file.is_open()) {
         LOG_WARN("Failed to write recent assets file: " + tempPath.string());
@@ -1726,70 +1020,9 @@ void InteractiveSession::showEmptyAssetMenu() {
     sendToUser(ss.str());
 }
 
-bool InteractiveSession::handleEmptyMenuSelection(const std::string& input) {
-    if (input.empty()) {
-        return true;  // 空输入，重新显示菜单
-    }
-    
-    char cmd = std::tolower(input[0]);
-    
-    switch (cmd) {
-        case 'r': {
-            // 刷新资产列表
-            sendToUser("\r\n\033[90m正在刷新资产列表...\033[0m\r\n");
-            // AssetManager 会在下次循环自动刷新
-            std::this_thread::sleep_for(std::chrono::milliseconds(500));
-            return true;
-        }
-        
-        case 'h': {
-            // 显示帮助
-            showHelp();
-            return true;
-        }
-        
-        case 'q':
-        case 'e': {  // exit 的 e
-            // 退出系统
-            state_ = SessionState::EXITING;
-            return true;
-        }
-        
-        case '@': {
-            // 尝试连接最近访问
-            if (input.length() > 1 && !recentAssets_.empty()) {
-                try {
-                    int index = std::stoi(input.substr(1)) - 1;
-                    if (index >= 0) {
-                        auto asset = resolveRecentAsset(static_cast<size_t>(index));
-                        if (asset && assetManager_->canUserAccess(username_, asset->id)) {
-                            sendToUser("\r\n\033[90m尝试连接最近访问...\033[0m\r\n");
-                            return connectToAsset(*asset);
-                        }
-                        sendToUser("\r\n\033[31m最近访问的资产已不可用\033[0m\r\n");
-                        std::this_thread::sleep_for(std::chrono::milliseconds(800));
-                    }
-                } catch (...) {
-                    // 无效的数字
-                }
-            }
-            return true;
-        }
-        
-        default: {
-            // 检查是否是搜索输入（长度大于1，不是命令）
-            if (input.length() > 1) {
-                sendToUser("\r\n\033[90m正在搜索: " + input + "...\033[0m\r\n");
-                // 搜索功能：如果资产列表为空，搜索也不会找到结果
-                // 但仍然给用户反馈
-                std::this_thread::sleep_for(std::chrono::milliseconds(500));
-                sendToUser("\033[31m未找到匹配的资产: " + input + "\033[0m\r\n");
-                std::this_thread::sleep_for(std::chrono::milliseconds(1000));
-                return true;
-            }
-            return false;  // 无效的命令
-        }
-    }
+void InteractiveSession::showHelp() {
+    sendToUser("\r\n输入序号、资产 ID 或主机名。纯数字主机名用 =名称。\r\n"
+               "^前缀、$后缀、关键字可筛选候选项，@序号选择最近访问。\r\n"
+               "n/p 翻页，r 刷新，q 退出。回车返回菜单。\r\n");
 }
-
-} // namespace sshjump
+}  // namespace sshjump

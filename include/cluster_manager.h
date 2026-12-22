@@ -15,6 +15,7 @@ namespace sshjump {
 
 // 前向声明
 class ClusterManager;
+class ForwardExecutor;
 
 // ============================================
 // 服务信息
@@ -50,7 +51,7 @@ struct AgentInfo {
     std::string agentId;
     std::string hostname;
     std::string ipAddress;
-    int port;
+    int port = 0;
     std::string version;
     std::string authToken;
     std::vector<ServiceInfo> services;
@@ -249,7 +250,7 @@ public:
     void unregisterAgentByConnection(const std::string& agentId, int controlFd);
     
     // 更新心跳
-    void updateHeartbeat(const std::string& agentId);
+    bool updateHeartbeat(const std::string& agentId, int controlFd = -1);
     
     // 获取Agent信息
     std::shared_ptr<AgentInfo> getAgent(const std::string& agentId);
@@ -292,7 +293,9 @@ public:
     bool deleteConfiguredAgent(const std::string& agentId);
     
     // 建立到Agent的转发连接
-    int establishForwardConnection(const std::string& agentId, int targetPort);
+    int establishForwardConnection(const std::string& agentId, int targetPort,
+                                   const std::string& expectedHost = {},
+                                   const std::atomic<bool>* cancelled = nullptr);
 
     // 设置 NAT 回拨隧道参数（端口池、重试、超时）
     void setReverseTunnelOptions(int portStart, int portEnd, int retries, int acceptTimeoutMs);
@@ -443,7 +446,8 @@ public:
     bool registerToCluster(const std::vector<ServiceInfo>& services);
     
     // 启动 (开始心跳和事件处理)
-    void start();
+    bool start(size_t threads = 4, int idleSeconds = 300,
+               size_t capacity = 256, int queueMs = 3000);
     
     // 停止
     void stop();
@@ -533,6 +537,7 @@ private:
     std::atomic<bool> running_;
     
     // 工作线程
+    std::unique_ptr<ForwardExecutor> forward_;
     std::thread workerThread_;
 
     // 互斥锁（递归：registerToCluster 会调用 connectToServer/sendMessage

@@ -63,41 +63,31 @@ TEST(tls_handshake_and_transfer, "TLS") {
     const std::string request = "hello tls";
     const std::string response = "world tls";
 
-    std::atomic<bool> serverOk{false};
+    // Catch2 v2 assertions must run on the test thread, after joining.
+    bool serverOk = false;
     std::thread serverThread([&]() {
         sshjump::TlsTransport tls;
-        ASSERT_TRUE(tls.setupServer(serverCtx.get(), fds[0]));
-        ASSERT_TRUE(tls.handshake(5000));
-
-        char buffer[64] = {0};
-        ASSERT_TRUE(tls.readAll(buffer, static_cast<int>(request.size()), 5000));
-        ASSERT_EQ(request, std::string(buffer, request.size()));
-
-        ASSERT_TRUE(tls.writeAll(response.data(),
-                                 static_cast<int>(response.size()), 5000));
+        char buffer[64]{};
+        serverOk = tls.setupServer(serverCtx.get(), fds[0]) && tls.handshake(5000) &&
+                   tls.readAll(buffer, static_cast<int>(request.size()), 5000) &&
+                   request == std::string(buffer, request.size()) &&
+                   tls.writeAll(response.data(), static_cast<int>(response.size()), 5000);
         tls.shutdown();
-        serverOk = true;
     });
 
     sshjump::TlsTransport clientTls;
-    ASSERT_TRUE(clientTls.setupClient(clientCtx.get(), fds[1]));
-    ASSERT_TRUE(clientTls.handshake(5000));
-
-    ASSERT_TRUE(clientTls.writeAll(request.data(),
-                                   static_cast<int>(request.size()), 5000));
-
-    char buffer[64] = {0};
-    ASSERT_TRUE(clientTls.readAll(buffer, static_cast<int>(response.size()),
-                                  5000));
-    ASSERT_EQ(response, std::string(buffer, response.size()));
-
+    char buffer[64]{};
+    const bool clientOk = clientTls.setupClient(clientCtx.get(), fds[1]) &&
+                          clientTls.handshake(5000) &&
+                          clientTls.writeAll(request.data(), static_cast<int>(request.size()), 5000) &&
+                          clientTls.readAll(buffer, static_cast<int>(response.size()), 5000);
     clientTls.shutdown();
     serverThread.join();
-
     closeFd(fds[0]);
     closeFd(fds[1]);
-
-    ASSERT_TRUE(serverOk.load());
+    ASSERT_TRUE(serverOk);
+    ASSERT_TRUE(clientOk);
+    ASSERT_EQ(response, std::string(buffer, response.size()));
     return true;
 }
 

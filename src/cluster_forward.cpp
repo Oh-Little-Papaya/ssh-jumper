@@ -26,20 +26,14 @@
 #include "config_manager.h"
 #include "password_utils.h"
 #include "thread_pool.h"
+#include "forward_executor.h"
+#include "io_reactor.h"
 
 #ifdef SSHJUMP_USE_FOLLY
 #include <folly/executors/CPUThreadPoolExecutor.h>
 #endif
 
 namespace sshjump {
-
-namespace {
-
-constexpr int kBridgePollIntervalMs = 1000;
-std::atomic<int> gForwardTaskThreads{kDefaultForwardTaskThreads};
-std::atomic<int> gBridgeIdleTimeoutSeconds{kDefaultBridgeIdleTimeoutSeconds};
-
-}  // namespace
 
 int connectTcpWithTimeout(const std::string& host, int port, int timeoutMs) {
   if (host.empty() || port <= 0 || port > 65535) {
@@ -111,145 +105,144 @@ int connectTcpWithTimeout(const std::string& host, int port, int timeoutMs) {
   return sockFd;
 }
 
-void bridgeSocketPair(int leftFd, int rightFd) {
-  if (leftFd < 0 || rightFd < 0) {
-    return;
+namespace {
+using Clock = Interest::Clock;
+
+// A full buffer disables reads on its source. Both directions can progress
+// independently, even after one peer has shut down its write side.
+struct Relay {
+  int fd[2];
+  struct Buffer {
+    char data[16384];
+    size_t begin = 0, end = 0;
+    bool eof = false;
+  } buffers[2];
+  int idle;
+  Clock::time_point last = Clock::now();
+
+  Relay(int left, int right, int seconds) : fd{left, right}, idle(seconds) {}
+  ~Relay() {
+    closeSocket(fd[0]);
+    closeSocket(fd[1]);
   }
-
-  setNonBlocking(leftFd);
-  setNonBlocking(rightFd);
-
-  char buffer[DEFAULT_BUFFER_SIZE];
-  const auto idleTimeout =
-      std::chrono::seconds(std::max(1, gBridgeIdleTimeoutSeconds.load()));
-  auto lastDataAt = std::chrono::steady_clock::now();
-
-  // 半关闭状态：一侧 EOF 后向对端 shutdown(SHUT_WR) 传播，
-  // 继续转发另一方向直至其也 EOF，避免截断在途数据。
-  bool leftEof = false;
-  bool rightEof = false;
-
-  while (!leftEof || !rightEof) {
-    struct pollfd pfds[2];
-    pfds[0].fd = leftFd;
-    pfds[0].events = leftEof ? 0 : POLLIN;
-    pfds[0].revents = 0;
-    pfds[1].fd = rightFd;
-    pfds[1].events = rightEof ? 0 : POLLIN;
-    pfds[1].revents = 0;
-
-    const int ret = poll(pfds, 2, kBridgePollIntervalMs);
-    if (ret < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      break;
-    }
-
-    if (ret == 0) {
-      if (std::chrono::steady_clock::now() - lastDataAt >= idleTimeout) {
-        LOG_WARN("Bridge idle timeout (" +
-                 std::to_string(idleTimeout.count()) +
-                 "s), closing socket pair");
-        break;
-      }
-      continue;
-    }
-
-    // 硬错误（未 EOF 一侧）：直接结束整个桥接
-    if (!leftEof && (pfds[0].revents & (POLLERR | POLLNVAL)) != 0) {
-      break;
-    }
-    if (!rightEof && (pfds[1].revents & (POLLERR | POLLNVAL)) != 0) {
-      break;
-    }
-
-    bool dataFlowed = false;
-
-    // POLLHUP 可能伴随未读完的数据，因此与 POLLIN 一样先 recv 再判 EOF
-    if (!leftEof && (pfds[0].revents & (POLLIN | POLLHUP)) != 0) {
-      const ssize_t n = recv(leftFd, buffer, sizeof(buffer), 0);
-      if (n > 0) {
-        if (!sendAllWithTimeout(rightFd,
-                                reinterpret_cast<const uint8_t*>(buffer),
-                                static_cast<size_t>(n), kSendTimeoutMs)) {
-          break;
+  bool advance(Interest& io) {
+    uint32_t mask[2] = {};
+    for (int i = 0; i < 2; ++i) {
+      auto& buf = buffers[i];
+      if (buf.eof) continue;
+      if (buf.begin == buf.end) {
+        auto n = recv(fd[i], buf.data, sizeof(buf.data), MSG_DONTWAIT);
+        if (n == 0) {
+          buf.eof = true;
+          shutdown(fd[1 - i], SHUT_WR);
+          continue;
         }
-        dataFlowed = true;
-      } else if (n == 0) {
-        // 左侧 EOF：向右侧传播半关闭，右侧数据仍继续转发
-        leftEof = true;
-        shutdown(rightFd, SHUT_WR);
-      } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
-        break;
-      }
-    }
-
-    if (!rightEof && (pfds[1].revents & (POLLIN | POLLHUP)) != 0) {
-      const ssize_t n = recv(rightFd, buffer, sizeof(buffer), 0);
-      if (n > 0) {
-        if (!sendAllWithTimeout(leftFd,
-                                reinterpret_cast<const uint8_t*>(buffer),
-                                static_cast<size_t>(n), kSendTimeoutMs)) {
-          break;
+        if (n > 0) {
+          buf.begin = 0;
+          buf.end = static_cast<size_t>(n);
+          last = Clock::now();
+        } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+          return false;
         }
-        dataFlowed = true;
-      } else if (n == 0) {
-        // 右侧 EOF：向左侧传播半关闭，左侧数据仍继续转发
-        rightEof = true;
-        shutdown(leftFd, SHUT_WR);
-      } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
-        break;
       }
+      if (buf.begin != buf.end) {
+        auto n = send(fd[1 - i], buf.data + buf.begin, buf.end - buf.begin,
+                      MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n > 0) {
+          buf.begin += n;
+          last = Clock::now();
+        } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+          return false;
+        }
+      }
+      if (buf.begin == buf.end) mask[i] |= EPOLLIN;
+      else mask[1 - i] |= EPOLLOUT;
     }
-
-    if (dataFlowed) {
-      lastDataAt = std::chrono::steady_clock::now();
-    }
+    io.watch(fd[0], mask[0]);
+    io.watch(fd[1], mask[1]);
+    io.deadline = last + std::chrono::seconds(idle);
+    return !io.watches.empty() && Clock::now() < io.deadline;
   }
+};
+}  // namespace
+
+struct ForwardExecutor::Impl {
+  size_t threads, capacity;
+  int idle, queueMs;
+  IoReactor io;
+  std::atomic<bool> stopping{false};
+  std::atomic<size_t> outstanding{0};
+#ifdef SSHJUMP_USE_FOLLY
+  std::unique_ptr<folly::CPUThreadPoolExecutor> pool;
+#else
+  std::unique_ptr<ThreadPool> pool;
+#endif
+  Impl(size_t n, int seconds, size_t cap, int ms)
+      : threads(n), capacity(cap), idle(seconds), queueMs(ms) {}
+};
+
+ForwardExecutor::ForwardExecutor(size_t n, int idle, size_t cap, int ms)
+    : impl_(std::make_unique<Impl>(n, idle, cap, ms)) {}
+
+bool ForwardExecutor::start() {
+  auto& s = *impl_;
+  if (s.pool || s.idle <= 0 || !s.threads || s.threads > 256 ||
+      !s.io.start(std::min<size_t>(4, s.threads), s.capacity, s.queueMs)) return false;
+#ifdef SSHJUMP_USE_FOLLY
+  s.pool = std::make_unique<folly::CPUThreadPoolExecutor>(s.threads);
+#else
+  s.pool = std::make_unique<ThreadPool>(s.threads, s.capacity);
+  s.pool->start();
+#endif
+  LOG_INFO("Agent forward threads=" + std::to_string(s.threads) +
+           " idle_seconds=" + std::to_string(s.idle) +
+           " queue_capacity=" + std::to_string(s.capacity) +
+           " queue_timeout_ms=" + std::to_string(s.queueMs));
+  return true;
 }
 
-void submitForwardTask(std::function<void()> task) {
+ForwardExecutor::~ForwardExecutor() {
+  auto& s = *impl_;
+  s.stopping = true;
+  if (s.pool) {
 #ifdef SSHJUMP_USE_FOLLY
-  // 惰性创建/重建 executor：setForwardRuntimeOptions 修改线程数后，
-  // 下一个任务会按当前配置重建（旧 executor 随引用释放而析构）。
-  static std::mutex executorMutex;
-  static std::shared_ptr<folly::CPUThreadPoolExecutor> executor;
-  static int executorThreads = 0;
-  std::shared_ptr<folly::CPUThreadPoolExecutor> ex;
-  {
-    std::lock_guard<std::mutex> lock(executorMutex);
-    const int threadCount = std::max(1, gForwardTaskThreads.load());
-    if (!executor || executorThreads != threadCount) {
-      executor = std::make_shared<folly::CPUThreadPoolExecutor>(threadCount);
-      executorThreads = threadCount;
-      LOG_INFO(
-          "Forward task executor initialized with Folly CPUThreadPoolExecutor, "
-          "threads=" + std::to_string(threadCount));
-    }
-    ex = executor;
-  }
-  ex->add(std::move(task));
+    s.pool->join();
 #else
-  static std::mutex executorMutex;
-  static std::shared_ptr<ThreadPool> executor;
-  static int executorThreads = 0;
-  std::shared_ptr<ThreadPool> ex;
-  {
-    std::lock_guard<std::mutex> lock(executorMutex);
-    const int threadCount = std::max(1, gForwardTaskThreads.load());
-    if (!executor || executorThreads != threadCount) {
-      auto pool = std::make_shared<ThreadPool>(threadCount);
-      pool->start();
-      executor = std::move(pool);
-      executorThreads = threadCount;
-      LOG_INFO("Forward task executor initialized with internal ThreadPool, "
-               "threads=" + std::to_string(threadCount));
-    }
-    ex = executor;
-  }
-  ex->submit(std::move(task));
+    s.pool->stop(false);
 #endif
+  }
+  s.io.stop();
+}
+
+bool ForwardExecutor::submit(std::function<void()> work) {
+  auto& s = *impl_;
+  if (!s.pool || !work || s.stopping) return false;
+  if (++s.outstanding > s.capacity) {
+    --s.outstanding;
+    return false;
+  }
+  const auto until = Clock::now() + std::chrono::milliseconds(s.queueMs);
+  auto execute = [&s, until, work = std::move(work)] {
+    --s.outstanding;
+    if (s.stopping) return;
+    if (Clock::now() < until) work();
+    else LOG_WARN("Forward task expired before dial");
+  };
+#ifdef SSHJUMP_USE_FOLLY
+  s.pool->add(std::move(execute));
+#else
+  if (!s.pool->submit(std::move(execute))) {
+    --s.outstanding;
+    return false;
+  }
+#endif
+  return true;
+}
+
+bool ForwardExecutor::bridge(int left, int right) {
+  auto& s = *impl_;
+  auto relay = std::make_shared<Relay>(left, right, s.idle);
+  return !s.stopping && s.io.submit([relay](Interest& io) { return relay->advance(io); });
 }
 
 // ============================================
@@ -342,8 +335,6 @@ void ClusterManager::setForwardRuntimeOptions(int forwardTaskThreads,
 
   forwardTaskThreads_ = forwardTaskThreads;
   bridgeIdleTimeoutSeconds_ = bridgeIdleTimeoutSeconds;
-  gForwardTaskThreads.store(forwardTaskThreads_);
-  gBridgeIdleTimeoutSeconds.store(bridgeIdleTimeoutSeconds_);
 
   LOG_INFO("Forward runtime options updated: threads=" +
            std::to_string(forwardTaskThreads_) +

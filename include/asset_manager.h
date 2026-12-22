@@ -54,6 +54,7 @@ struct UserPermission {
     std::vector<std::string> deniedAssets;      // 明确拒绝的资产
     bool allowAll = false;                      // 是否允许访问所有
     int maxSessions = 10;                       // 最大并发会话数
+    std::string targetUser;
     bool needApproval = false;                  // 是否需要审批
     
     // 检查是否允许访问指定资产

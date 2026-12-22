@@ -69,7 +69,6 @@ AGENT_CMD=(
     -s "$SERVER_HOST"
     -p "$SERVER_PORT"
     -i "$AGENT_ID"
-    -t "$AGENT_TOKEN"
     -n "$AGENT_HOSTNAME"
     -v
 )
@@ -78,4 +77,5 @@ if [ -n "$AGENT_IP" ]; then
     AGENT_CMD+=(-I "$AGENT_IP")
 fi
 
+export SSH_JUMP_AGENT_TOKEN="$AGENT_TOKEN"
 exec "${AGENT_CMD[@]}"

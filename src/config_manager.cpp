@@ -338,7 +338,57 @@ bool ConfigManager::updateUser(const std::string& username, const std::function<
         it->second = original;
         return false;
     }
+    approvals_.erase(username);
     return true;
+}
+
+bool ConfigManager::changeRequiredPassword(const std::string& username, const std::string& previousHash,
+                                           const std::string& password) {
+    if (password.size() < 12 || password.size() > 256 || verifyUserPassword(username, password)) return false;
+    const auto hash = hashPasswordPbkdf2(password);
+    if (hash.empty()) return false;
+    return updateUser(username, [&](UserAuthInfo& u) {
+        if (!u.enabled || !u.mustChangePassword || u.passwordHash != previousHash) return false;
+        u.passwordHash = hash;
+        u.mustChangePassword = false;
+        return true;
+    });
+}
+
+bool ConfigManager::grantApproval(const std::string& username, const std::string& assetId) {
+    std::unique_lock<std::shared_mutex> lock(configMutex_);
+    auto user = serverConfig_.users.find(username);
+    if (assetId.empty() || user == serverConfig_.users.end() || !user->second.enabled) return false;
+    auto& grants = approvals_[username];
+    const auto now = std::chrono::steady_clock::now();
+    for (auto it = grants.begin(); it != grants.end();) {
+        if (it->second <= now) it = grants.erase(it);
+        else ++it;
+    }
+    if (grants.size() >= 1024 && !grants.count(assetId)) return false;
+    grants[assetId] = now + std::chrono::minutes(5);
+    return true;
+}
+
+bool ConfigManager::acquireSession(const std::string& username, const std::string& assetId, int limit, bool approval) {
+    std::unique_lock<std::shared_mutex> lock(configMutex_);
+    auto user = serverConfig_.users.find(username);
+    if (user == serverConfig_.users.end() || !user->second.enabled || user->second.mustChangePassword ||
+        limit <= 0 || activeSessions_[username] >= static_cast<size_t>(limit)) return false;
+    if (approval) {
+        auto& grants = approvals_[username];
+        auto it = grants.find(assetId);
+        if (it == grants.end() || it->second <= std::chrono::steady_clock::now()) return false;
+        grants.erase(it);
+    }
+    ++activeSessions_[username];
+    return true;
+}
+
+void ConfigManager::releaseSession(const std::string& username) {
+    std::unique_lock<std::shared_mutex> lock(configMutex_);
+    auto it = activeSessions_.find(username);
+    if (it != activeSessions_.end() && --it->second == 0) activeSessions_.erase(it);
 }
 
 bool ConfigManager::deleteUser(const std::string& username) {
@@ -351,6 +401,7 @@ bool ConfigManager::deleteUser(const std::string& username) {
         return false;
     }
     const UserAuthInfo original = it->second;
+    approvals_.erase(username);
     serverConfig_.users.erase(it);
     if (!saveUsersUnlocked()) {
         serverConfig_.users[username] = original;
@@ -453,22 +504,22 @@ bool ConfigManager::loadUsers(const std::string& path) {
         // 格式: username = password_hash [:public_key] [:must_change] [:disabled]
         size_t pos = line.find('=');
         if (pos == std::string::npos) {
-            continue;
+            return false;
         }
 
         std::string username = trimString(line.substr(0, pos));
         std::string value = trimString(line.substr(pos + 1));
 
-        if (username.empty() || value.empty()) {
-            continue;
+        if (username.empty() || value.empty() || loadedUsers.count(username)) {
+            return false;
         }
 
         UserAuthInfo user;
         user.username = username;
 
         std::vector<std::string> parts = splitString(value, ':');
-        if (parts.empty()) {
-            continue;
+        if (parts.empty() || trimString(parts[0]).empty()) {
+            return false;
         }
 
         user.passwordHash = trimString(parts[0]);
@@ -510,10 +561,12 @@ bool ConfigManager::loadUsers(const std::string& path) {
         LOG_INFO("Loaded user: " + username);
     }
 
+    if (file.bad()) return false;
     file.close();
 
     {
         std::unique_lock<std::shared_mutex> lock(configMutex_);
+        approvals_.clear();
         serverConfig_.security.usersFile = path;
         serverConfig_.users = std::move(loadedUsers);
         LOG_INFO("Users loaded from: " + path + ", total: " + std::to_string(serverConfig_.users.size()));
@@ -662,7 +715,7 @@ bool ConfigManager::verifyUserPassword(const std::string& username, const std::s
     if (!newHash.empty()) {
         std::unique_lock<std::shared_mutex> lock(configMutex_);
         auto it = serverConfig_.users.find(username);
-        if (it != serverConfig_.users.end() && it->second.enabled) {
+        if (it != serverConfig_.users.end() && it->second.enabled && it->second.passwordHash == storedHash) {
             it->second.passwordHash = newHash;
             if (!saveUsersUnlocked()) {
                 LOG_WARN("Failed to persist upgraded password hash for user " + username);

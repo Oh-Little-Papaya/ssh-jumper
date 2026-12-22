@@ -240,7 +240,7 @@ TEST(tcp_options, "通用工具") {
 }
 
 TEST(set_nonblocking, "通用工具") {
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
     ASSERT_TRUE(fd >= 0);
     
     int ret = setNonBlocking(fd);

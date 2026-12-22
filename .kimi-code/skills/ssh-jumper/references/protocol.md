@@ -48,3 +48,7 @@ REGISTER 与 FORWARD_REQUEST 的 payload 为 `{agentId, secure:{alg,salt,iv,ciph
 - 心跳 30s;服务端 90s 未收心跳 → 下线 Agent
 - TLS 握手 10s 超时、未注册 pending 连接 60s 超时,均由 checkAgentHealth 清理
 - 用户 SSH:认证阶段 60s、认证后等待通道请求 60s;目标 connect 10s
+
+## 节点归属和审批
+
+注册外层 ID 必填。已配置节点仅接受独立凭据，共享注册必须通过 `--allow-shared-registration` 开启，仅适用于未配置节点。旧控制连接的心跳和注销不会改变新登记。管理操作 `approve_session` 绑定 `username` 和 `agentId`，有效五分钟，仅供一次尝试。

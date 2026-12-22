@@ -14,9 +14,7 @@
 #include <thread>
 #include <vector>
 
-#ifdef SSHJUMP_USE_FOLLY
-#include <folly/executors/CPUThreadPoolExecutor.h>
-#endif
+#include "forward_executor.h"
 
 namespace {
 
@@ -69,22 +67,9 @@ bool parseArgs(int argc, char* argv[], BenchConfig& cfg) {
     return true;
 }
 
-bool submitForwardTask(std::function<void()> task) {
-#ifdef SSHJUMP_USE_FOLLY
-    static folly::CPUThreadPoolExecutor executor(4);
-    executor.add(std::move(task));
-    return true;
-#else
-    try {
-        std::thread(std::move(task)).detach();
-        return true;
-    } catch (const std::exception&) {
-        return false;
-    }
-#endif
-}
-
 double runOneRound(const BenchConfig& cfg) {
+    sshjump::ForwardExecutor executor(4, 300, 256, 60000);
+    if (!executor.start()) std::exit(1);
     std::atomic<int> done{0};
     std::mutex mutex;
     std::condition_variable cv;
@@ -95,7 +80,7 @@ double runOneRound(const BenchConfig& cfg) {
         auto task = [&, i]() {
             volatile uint64_t sink = 0;
             for (int j = 0; j < cfg.work; ++j) {
-                sink += static_cast<uint64_t>((i + 1) * (j + 3));
+                sink += static_cast<uint64_t>(i + 1) * (j + 3);
             }
             if (done.fetch_add(1, std::memory_order_release) + 1 == cfg.tasks) {
                 std::lock_guard<std::mutex> lock(mutex);
@@ -103,9 +88,7 @@ double runOneRound(const BenchConfig& cfg) {
             }
             (void)sink;
         };
-        if (!submitForwardTask(task)) {
-            task();
-        }
+        while (!executor.submit(task)) std::this_thread::yield();
     }
 
     std::unique_lock<std::mutex> lock(mutex);
@@ -115,6 +98,43 @@ double runOneRound(const BenchConfig& cfg) {
 
     const auto end = std::chrono::steady_clock::now();
     return std::chrono::duration<double, std::milli>(end - start).count();
+}
+
+// A round trip across the production nonblocking relay. These samples exclude
+// network, authentication and terminal rendering time.
+bool benchRelay() {
+    using Clock = std::chrono::steady_clock;
+    sshjump::ForwardExecutor executor(4, 30);
+    if (!executor.start()) return false;
+    int a[2], b[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, a)) return false;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, b)) {
+        close(a[0]);
+        close(a[1]);
+        return false;
+    }
+    struct Endpoints {
+        int client, target;
+        ~Endpoints() { close(client); close(target); }
+    } ends{a[0], b[0]};
+    if (!executor.bridge(a[1], b[1])) return false;
+    for (int fd : {a[0], b[0]}) {
+        timeval tv{3, 0};
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    }
+    std::vector<double> us;
+    for (int i = 0; i < 1010; ++i) {
+        const auto start = Clock::now();
+        char byte = 'x';
+        if (send(a[0], &byte, 1, MSG_NOSIGNAL) != 1 || recv(b[0], &byte, 1, 0) != 1 ||
+            send(b[0], &byte, 1, MSG_NOSIGNAL) != 1 || recv(a[0], &byte, 1, 0) != 1 ||
+            byte != 'x') return false;
+        if (i >= 10) us.push_back(std::chrono::duration<double, std::micro>(Clock::now() - start).count());
+    }
+    std::sort(us.begin(), us.end());
+    std::cout << "RELAY_RTT_US_P50=" << us[499] << "\nRELAY_RTT_US_P95=" << us[949]
+              << "\nRELAY_RTT_US_P99=" << us[989] << "\n";
+    return true;
 }
 
 }  // namespace
@@ -163,5 +183,5 @@ int main(int argc, char* argv[]) {
               << "P50_MS=" << p50Ms << "\n"
               << "P50_TPS=" << p50Tps << "\n";
 
-    return 0;
+    return benchRelay() ? 0 : 1;
 }

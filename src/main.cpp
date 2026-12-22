@@ -60,9 +60,9 @@ void printUsage(const char* program) {
               << "  -a, --agent-port <port> Agent cluster port (default: 8888)\n"
               << "      --listen-address <addr>            SSH listen address (default: 0.0.0.0)\n"
               << "      --cluster-listen-address <addr>    Cluster listen address (default: 0.0.0.0)\n"
-              << "      --user <name:password>             Add user from CLI (repeatable)\n"
-              << "      --user-hash <name:hash>            Add user hash from CLI (repeatable)\n"
-              << "      --token <token>                    Shared cluster token for all agents\n"
+              << "      --user <name:password>             Bootstrap only if users file is missing\n"
+              << "      --user-hash <name:hash>            Bootstrap hash only if users file is missing\n"
+              << "      --token <token>                    Optional enrollment token for new agents\n"
               << "      --token-file <path>                Read shared cluster token from file\n"
               << "      --admin-token <token>              Admin API token (for cluster admin tool)\n"
               << "      --admin-token-file <path>          Read admin token from file\n"
@@ -70,6 +70,16 @@ void printUsage(const char* program) {
               << "      --cluster-tls-key <path>           Cluster control channel TLS private key\n"
               << "      --cluster-tls-ca <path>            Cluster control channel client CA (enables mTLS)\n"
               << "      --host-key-path <path>             Persistent SSH host key path\n"
+              << "      --permissions-file <path>  Asset permissions (required, defaults to /etc/ssh_jump/user_permissions.conf)\n"
+              << "      --session-path <dir>  Session recording directory\n"
+              << "      --recording <mode>  off, optional (default), required\n"
+              << "      --record-input   Opt in to recording raw input, including secrets\n"
+              << "      --ssh-io-threads <n>  SSH reactor threads (default 4)\n"
+              << "      --ssh-idle-seconds <n>  SSH idle timeout (default 300)\n"
+              << "      --queue-capacity <n>  Pending capacity per I/O shard and setup pool\n"
+              << "      --queue-timeout-ms <n>  Time limit before starting queued work\n"
+              << "      --allow-shared-registration   Allow shared enrollment of unconfigured agents\n"
+              << "      --default-target-key-password-file <path>  Read target private key passphrase from file\n"
               << "      --users-file <path>                Persisted users file (default: /etc/ssh_jump/users.conf)\n"
               << "      --agent-token-file <path>          Persisted agent token file (default: /etc/ssh_jump/agent_tokens.conf)\n"
               << "      --child-node <id:addr[:ssh[:cluster[:name]]]> Add child node from CLI (repeatable, IPv6 use [addr])\n"
@@ -83,8 +93,8 @@ void printUsage(const char* program) {
               << "      --reverse-tunnel-port-end <port>   Reverse tunnel port pool end (default: 38199)\n"
               << "      --reverse-tunnel-retries <n>       Reverse tunnel retries (default: 3)\n"
               << "      --reverse-tunnel-accept-timeout-ms <ms> Reverse tunnel accept timeout (default: 7000)\n"
-              << "      --forward-task-threads <n>         Forward relay worker threads (default: 4)\n"
-              << "      --bridge-idle-timeout-seconds <n>  Forward relay idle timeout (default: 300)\n"
+              << "      --forward-task-threads <n>         Server dial workers (default: 4)\n"
+              << "      --bridge-idle-timeout-seconds <n>  Alias of --ssh-idle-seconds\n"
               << "      --max-connections-per-minute <n>   SSH connection rate limit (default: 0, unlimited)\n"
               << "      --max-connections <n>            Max concurrent SSH connections (default: 10000)\n"
               << "      --pid-file <path>                  PID file path\n"
@@ -95,14 +105,15 @@ void printUsage(const char* program) {
               << "  -h, --help              Show this help message\n"
               << "  -V, --version           Show version information\n"
               << "\nUser Access Methods:\n"
-              << "  1. Direct:    ssh -p 2222 admin@jump.example.com web-server-01\n"
-              << "  2. Env var:   JUMP_TARGET=web-server-01 ssh -p 2222 admin@jump.example.com\n"
+              << "  1. Direct:    ssh -t -p 2222 admin@jump.example.com web-server-01\n"
+              << "  2. By name:   ssh -t -p 2222 admin@jump.example.com =123\n"
               << "  3. Interactive: ssh -p 2222 admin@jump.example.com\n"
               << "  4. Quick:     ssh -p 2222 admin@jump.example.com @1\n"
               << "  5. Reconnect (tmux): ssh -p 2222 admin@jump.example.com (auto-attach)\n"
               << "\nExamples:\n"
-              << "  " << program << " -p 2222 -a 8888 --token-file /etc/ssh_jump/cluster_token --admin-token-file /etc/ssh_jump/admin_token\n"
-              << "  SSH_JUMP_CLUSTER_TOKEN=... SSH_JUMP_ADMIN_TOKEN=... " << program << " -d --user-hash admin:PBKDF2$100000$...$...\n";
+              << "  " << program << " --admin-token-file /etc/ssh_jump/admin_token"
+              << " --permissions-file /etc/ssh_jump/user_permissions.conf"
+              << " --default-target-user ops --default-target-private-key /etc/ssh_jump/target_key\n";
 }
 
 // 打印版本信息
@@ -399,6 +410,10 @@ int main(int argc, char* argv[]) {
     std::string clusterTlsCertFile;
     std::string clusterTlsKeyFile;
     std::string clusterTlsCaFile;
+    SSHConfig io;
+    LoggingConfig recording;
+    bool allowShared = false;
+    std::string permissionsFile = AssetsConfig().permissionsFile;
     std::string usersFile = SecurityConfig().usersFile;
     std::string agentTokenFile = ClusterConfig().agentTokenFile;
     std::string pidFile = defaultPidFilePath();
@@ -459,6 +474,16 @@ int main(int argc, char* argv[]) {
     
     // 命令行参数解析
     static struct option longOptions[] = {
+        {"permissions-file", required_argument, nullptr, 2000},
+        {"session-path", required_argument, nullptr, 2001},
+        {"recording", required_argument, nullptr, 2002},
+        {"record-input", no_argument, nullptr, 2003},
+        {"ssh-io-threads", required_argument, nullptr, 2004},
+        {"ssh-idle-seconds", required_argument, nullptr, 2005},
+        {"queue-capacity", required_argument, nullptr, 2006},
+        {"queue-timeout-ms", required_argument, nullptr, 2007},
+        {"allow-shared-registration", no_argument, nullptr, 2008},
+        {"default-target-key-password-file", required_argument, nullptr, 2009},
         {"port", required_argument, nullptr, 'p'},
         {"agent-port", required_argument, nullptr, 'a'},
         {"listen-address", required_argument, nullptr, OPT_LISTEN_ADDRESS},
@@ -527,7 +552,7 @@ int main(int argc, char* argv[]) {
                 std::string username;
                 std::string password;
                 if (!splitSpec(optarg, ':', username, password)) {
-                    std::cerr << "Invalid --user format, expected name:password, got: " << optarg << '\n';
+                    std::cerr << "Invalid --user format, expected name:password" << '\n';
                     return 1;
                 }
                 cliUsers.emplace_back(username, password);
@@ -537,7 +562,7 @@ int main(int argc, char* argv[]) {
                 std::string username;
                 std::string hashValue;
                 if (!splitSpec(optarg, ':', username, hashValue)) {
-                    std::cerr << "Invalid --user-hash format, expected name:hash, got: " << optarg << '\n';
+                    std::cerr << "Invalid --user-hash format, expected name:hash" << '\n';
                     return 1;
                 }
                 cliUsersHash.emplace_back(username, hashValue);
@@ -572,6 +597,18 @@ int main(int argc, char* argv[]) {
             case OPT_HOST_KEY_PATH:
                 hostKeyPath = trimString(optarg);
                 break;
+            case 2000: permissionsFile = optarg; break;
+            case 2001: recording.sessionPath = optarg; break;
+            case 2002: if (std::string(optarg) != "off" && std::string(optarg) != "optional" && std::string(optarg) != "required") return 1;
+                recording.sessionRecording = std::string(optarg) != "off";
+                recording.recordingRequired = std::string(optarg) == "required"; break;
+            case 2003: recording.recordInput = true; break;
+            case 2004: io.ioThreads = safeStringToInt(optarg, 0); break;
+            case 2005: bridgeIdleTimeoutSeconds = io.idleTimeout = safeStringToInt(optarg, 0); break;
+            case 2006: io.queueCapacity = safeStringToInt(optarg, 0); break;
+            case 2007: io.queueTimeoutMs = safeStringToInt(optarg, 0); break;
+            case 2008: allowShared = true; break;
+            case 2009: defaultTargetKeyPassword = readTokenFromFile(optarg); if (defaultTargetKeyPassword.empty()) return 1; break;
             case OPT_USERS_FILE:
                 usersFile = trimString(optarg);
                 break;
@@ -639,10 +676,10 @@ int main(int argc, char* argv[]) {
                 reverseTunnelAcceptTimeoutMs = safeStringToInt(optarg, 7000);
                 break;
             case OPT_FORWARD_TASK_THREADS:
-                forwardTaskThreads = safeStringToInt(optarg, 4);
+                forwardTaskThreads = safeStringToInt(optarg, 0);
                 break;
             case OPT_BRIDGE_IDLE_TIMEOUT_SECONDS:
-                bridgeIdleTimeoutSeconds = safeStringToInt(optarg, 300);
+                io.idleTimeout = bridgeIdleTimeoutSeconds = safeStringToInt(optarg, 0);
                 break;
             case OPT_MAX_CONNECTIONS_PER_MINUTE:
                 maxConnectionsPerMinute = safeStringToInt(optarg, 0);
@@ -746,6 +783,22 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    if (io.ioThreads < 1 || io.ioThreads > 128 || io.idleTimeout < 1 || io.idleTimeout > 86400 ||
+        io.queueCapacity < 1 || io.queueCapacity > 65536 || io.queueTimeoutMs < 1 ||
+        io.queueTimeoutMs > 120000 || permissionsFile.empty() || usersFile.empty() ||
+        (allowShared && sharedClusterToken.empty()) ||
+        (allowShared && sharedClusterToken == adminApiToken)) {
+        std::cerr << "Invalid I/O, file or enrollment settings\n";
+        return 1;
+    }
+    if (recording.sessionRecording) {
+        std::error_code ec;
+        if (!recording.sessionPath.empty()) fs::create_directories(recording.sessionPath, ec);
+        if (ec || ::access(recording.sessionPath.c_str(), W_OK | X_OK) != 0) {
+            LOG_WARN("Recording directory unavailable: " + recording.sessionPath);
+            if (recording.recordingRequired) return 1;
+        }
+    }
     if (!ensurePersistentHostKeys(hostKeyPath)) {
         std::cerr << "Failed to prepare persistent host key: "
                   << hostKeyPath << '\n';
@@ -795,7 +848,12 @@ int main(int argc, char* argv[]) {
         config.cluster.forwardTaskThreads = forwardTaskThreads;
         config.cluster.bridgeIdleTimeoutSeconds = bridgeIdleTimeoutSeconds;
 
-        config.assets.permissionsFile = AssetsConfig().permissionsFile;
+        config.assets.permissionsFile = permissionsFile;
+        config.ssh.ioThreads = io.ioThreads;
+        config.ssh.idleTimeout = io.idleTimeout;
+        config.ssh.queueCapacity = io.queueCapacity;
+        config.ssh.queueTimeoutMs = io.queueTimeoutMs;
+        config.logging = recording;
 
         config.security.usersFile = usersFile;
         config.security.defaultTargetUser = defaultTargetUser;
@@ -814,39 +872,34 @@ int main(int argc, char* argv[]) {
     });
 
     std::error_code fileEc;
-    if (!usersFile.empty() && fs::exists(usersFile, fileEc) &&
-        fs::is_regular_file(usersFile, fileEc)) {
-        configManager.loadUsers(usersFile);
+    auto status = fs::symlink_status(usersFile, fileEc);
+    const bool bootstrap = status.type() == fs::file_type::not_found &&
+        (!fileEc || fileEc == std::errc::no_such_file_or_directory);
+    if (!bootstrap && (fileEc || !fs::is_regular_file(status) || !configManager.loadUsers(usersFile))) {
+        LOG_FATAL("Cannot load user database, refusing to overwrite " + usersFile);
+        return 1;
     }
-
-    configManager.updateServerConfig([&](ServerConfig& config) {
-        for (const auto& userSpec : cliUsers) {
-            UserAuthInfo user;
-            user.username = userSpec.first;
-            user.passwordHash = security::hashPasswordPbkdf2(userSpec.second);
-            user.enabled = true;
-            if (user.passwordHash.empty()) {
-                LOG_FATAL("Failed to hash CLI password for user: " + user.username);
-                continue;
+    if (bootstrap) {
+        for (const auto& spec : cliUsers) {
+            auto hash = security::hashPasswordPbkdf2(spec.second);
+            if (hash.empty()) return 1;
+            cliUsersHash.emplace_back(spec.first, std::move(hash));
+        }
+        if (cliUsersHash.empty()) {
+            LOG_FATAL("Missing users file. Initialize accounts first.");
+            return 1;
+        }
+        configManager.updateServerConfig([&](ServerConfig& config) {
+            for (const auto& spec : cliUsersHash) {
+                UserAuthInfo user;
+                user.username = spec.first;
+                user.passwordHash = spec.second;
+                config.users.emplace(user.username, user);
             }
-            config.users[user.username] = user;
-            LOG_INFO("Loaded CLI user (plain password): " + user.username);
-        }
-
-        for (const auto& userSpec : cliUsersHash) {
-            UserAuthInfo user;
-            user.username = userSpec.first;
-            user.passwordHash = userSpec.second;
-            user.enabled = true;
-            config.users[user.username] = user;
-            LOG_INFO("Loaded CLI user-hash: " + user.username);
-        }
-    });
-
-    if ((!cliUsers.empty() || !cliUsersHash.empty()) && !usersFile.empty()) {
-        if (!configManager.persistUsers()) {
-            LOG_WARN("Failed to persist bootstrap users into: " + usersFile);
-        }
+        });
+        if (!configManager.persistUsers()) return 1;
+    } else if (!cliUsers.empty() || !cliUsersHash.empty()) {
+        LOG_WARN("Ignoring bootstrap arguments because the users file already exists");
     }
 
     const auto currentConfig = configManager.getServerConfig();
@@ -925,17 +978,24 @@ int main(int argc, char* argv[]) {
 
     if (!clusterConfig.agentTokenFile.empty()) {
         std::error_code tokenEc;
-        if (fs::exists(clusterConfig.agentTokenFile, tokenEc) &&
-            fs::is_regular_file(clusterConfig.agentTokenFile, tokenEc)) {
+        const auto tokenStatus = fs::symlink_status(clusterConfig.agentTokenFile, tokenEc);
+        if (fs::is_regular_file(tokenStatus) && !tokenEc) {
             if (!clusterManager->loadAgentTokens(clusterConfig.agentTokenFile)) {
-                LOG_WARN("Failed to load agent token file: " + clusterConfig.agentTokenFile);
+                LOG_ERROR("Failed to load agent token file: " + clusterConfig.agentTokenFile);
+                removePidFile(pidFile);
+                return 1;
             }
-        } else {
+        } else if (tokenStatus.type() == fs::file_type::not_found &&
+                   (!tokenEc || tokenEc == std::errc::no_such_file_or_directory)) {
             clusterManager->setAgentTokenFilePath(clusterConfig.agentTokenFile);
+        } else {
+            LOG_FATAL("Invalid or unreadable agent token file");
+            removePidFile(pidFile);
+            return 1;
         }
     }
 
-    if (!sharedClusterToken.empty()) {
+    if (allowShared) {
         clusterManager->setSharedToken(sharedClusterToken);
         LOG_INFO("Loaded shared cluster token from " +
                  (sharedClusterTokenSource.empty() ? std::string("unknown source")
@@ -949,13 +1009,6 @@ int main(int argc, char* argv[]) {
                                               : adminApiTokenSource));
     }
     
-    if (sharedClusterToken.empty()) {
-        LOG_FATAL("No cluster token configured. Provide --token.");
-        removePidFile(pidFile);
-        ssh_finalize();
-        return 1;
-    }
-
     if (adminApiToken.empty()) {
         LOG_FATAL("No admin API token configured. Provide --admin-token.");
         removePidFile(pidFile);
@@ -987,34 +1040,17 @@ int main(int argc, char* argv[]) {
     }
     LOG_INFO("Child node registry ready, count=" + std::to_string(nodeRegistry->size()));
     
-    // 权限文件加载成功时不做任何兜底放行，未配置权限的用户保持默认拒绝；
-    // 仅当权限文件完全缺失时，才对已启用用户兜底放行为 allow_all，并显著告警。
-    if (permissionsLoaded) {
-        LOG_INFO("Permissions loaded from file: " +
-                 runtimeConfig.assets.permissionsFile);
-    } else {
-        const auto& users = runtimeConfig.users;
-        int fallbackPermissionCount = 0;
-        for (const auto& pair : users) {
-            if (!pair.second.enabled) {
-                continue;
-            }
-            UserPermission permission;
-            permission.username = pair.first;
-            permission.allowAll = true;
-            assetManager->upsertUserPermission(permission);
-            ++fallbackPermissionCount;
-        }
-        LOG_WARN("Permissions file unavailable: " +
-                 runtimeConfig.assets.permissionsFile +
-                 ", fallback allow_all for enabled users=" +
-                 std::to_string(fallbackPermissionCount) +
-                 " (ALL enabled users can access ALL assets; restore the permissions file ASAP)");
+    if (!permissionsLoaded) {
+        LOG_FATAL("A valid permissions file is required. No assets granted.");
+        clusterManager->stop();
+        removePidFile(pidFile);
+        return 1;
     }
-    
+
     // 创建并启动 SSH 服务器
     auto sshServer = std::make_unique<SSHServer>();
     const auto& sshConfig = runtimeConfig.ssh;
+    sshServer->setMaxConnections(runtimeConfig.security.maxConnections);
     if (!sshServer->initialize(sshConfig.listenAddress, sshConfig.port, sshConfig.hostKeyPath, eventLoop)) {
         LOG_FATAL("Failed to initialize SSH server");
         removePidFile(pidFile);
@@ -1028,8 +1064,7 @@ int main(int argc, char* argv[]) {
     sshServer->setNodeRegistry(nodeRegistry);
     const int rateLimitPerMinute = runtimeConfig.security.maxConnectionsPerMinute;
     sshServer->setConnectionRateLimitPerMinute(rateLimitPerMinute);
-    sshServer->setMaxConnections(
-        static_cast<size_t>(runtimeConfig.security.maxConnections));
+
     if (rateLimitPerMinute <= 0) {
         LOG_INFO("Connection rate limit disabled");
     } else {
@@ -1050,26 +1085,20 @@ int main(int argc, char* argv[]) {
     LOG_INFO("Direct connect: ssh -p " + std::to_string(sshConfig.port) + " username@<server> <asset>");
     LOG_INFO("Interactive: ssh -p " + std::to_string(sshConfig.port) + " username@<server>");
     
-    // 启动定时器线程，定期清理超时连接
+    // 定时采集运行指标。会话截止时间由所属 I/O 线程执行。
     TimerThread cleanupTimer;
     cleanupTimer.start();
-    cleanupTimer.scheduleRepeat(std::chrono::seconds(60), [&sshServer]() {
-        sshServer->getConnectionPool()->cleanupTimeoutConnections(300);
+    cleanupTimer.scheduleRepeat(std::chrono::seconds(30), [&sshServer]() {
+        sshServer->reportMetrics();
     });
     
     // 主事件循环
-    int shutdownTimeout = 0;
+
     while (g_running != 0) {
         eventLoop->poll(100);  // 100ms 超时
     }
     
     LOG_INFO("Shutting down...");
-    
-    // 给服务一些时间处理剩余连接，但最多等3秒
-    while (shutdownTimeout < 30) {  // 30 * 100ms = 3秒
-        eventLoop->poll(100);
-        shutdownTimeout++;
-    }
     
     // 停止服务
     LOG_INFO("Stopping services...");

@@ -25,6 +25,7 @@ bool buildSecureWirePayload(const std::string& plaintext,
     }
 
     nlohmann::json wire;
+    wire["agentId"] = nlohmann::json::parse(plaintext).at("agentId");
     wire["secure"] = {
         {"alg", "AES-256-GCM"},
         {"salt", saltHex},
@@ -1066,5 +1067,40 @@ TEST(cluster_manager_persists_configured_agents, "集群管理") {
     ASSERT_FALSE(deleted.getConfiguredAgent("persist-node").has_value());
 
     std::remove(tokenFile);
+    return true;
+}
+
+TEST(replaced_connection_cannot_logout_new_owner, "集群管理") {
+    ClusterManager manager;
+    manager.setSharedToken("temporary-enrollment");
+    int fd[2];
+    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fd));
+    AgentConnection old(fd[1], &manager);
+    ASSERT_TRUE(old.initialize());
+    auto deliver = [&](AgentMessageType type, const std::string& body) {
+        auto frame = AgentMessage::create(type, body).serialize();
+        return send(fd[0], frame.data(), frame.size(), MSG_NOSIGNAL) ==
+            static_cast<ssize_t>(frame.size()) && old.onRead() >= 0;
+    };
+    nlohmann::json req{
+        {"agentId", "node"}, {"hostname", "host"}, {"ipAddress", "10.0.0.4"},
+        {"authToken", "temporary-enrollment"}, {"nonce", generateUUID()},
+        {"ts", std::chrono::duration_cast<std::chrono::seconds>(
+                   std::chrono::system_clock::now().time_since_epoch()).count()}
+    };
+    std::string payload;
+    ASSERT_TRUE(buildSecureWirePayload(req.dump(), "temporary-enrollment", payload));
+    ASSERT_TRUE(deliver(AgentMessageType::REGISTER, payload));
+    auto info = manager.getAgent("node");
+    ASSERT_NOT_NULL(info);
+    const int next = fd[1] + 1;
+    ASSERT_TRUE(manager.registerAgent(*info, next));
+    auto before = manager.getAgent("node")->lastHeartbeat;
+    ASSERT_TRUE(deliver(AgentMessageType::HEARTBEAT, ""));
+    ASSERT_TRUE(manager.getAgent("node")->lastHeartbeat == before);
+    ASSERT_TRUE(deliver(AgentMessageType::UNREGISTER, ""));
+    old.close();
+    ASSERT_TRUE(manager.updateHeartbeat("node", next));
+    closeSocket(fd[0]);
     return true;
 }

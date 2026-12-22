@@ -59,7 +59,7 @@ FUNC_TEST_WITH_TIMEOUT(complete_workflow, "集成测试", 30) {
     
     // 2. 启动 Agent
     std::cout << "\n    [2/5] 启动 Agent... " << std::flush;
-    FUNC_ASSERT_TRUE(g_testEnv.startAgent("web-01", g_testEnv.getClusterToken(), "web-server-01"));
+    FUNC_ASSERT_TRUE(g_testEnv.startAgent("web-01", "web01-secret-token", "web-server-01"));
     FUNC_ASSERT_TRUE(g_testEnv.isAgentRunning());
     FUNC_ASSERT_TRUE(waitForNodeOnline("web-01", true));
     std::cout << "OK (PID: " << g_testEnv.getAgentPid() << ")" << std::flush;
@@ -112,23 +112,22 @@ FUNC_TEST_WITH_TIMEOUT(multiple_agents, "集成测试", 45) {
     FUNC_ASSERT_TRUE(g_testEnv.isServerRunning());
     
     // 启动多个 Agent
-    ProcessManager agent1, agent2, agent3;
-    g_testEnv.registerProcess(&agent1);
-    g_testEnv.registerProcess(&agent2);
-    g_testEnv.registerProcess(&agent3);
+    auto& agent1 = g_testEnv.createProcess();
+    auto& agent2 = g_testEnv.createProcess();
+    auto& agent3 = g_testEnv.createProcess();
     
     std::vector<std::string> args1 =
-        g_testEnv.getAgentArgs("web-01", g_testEnv.getClusterToken(),
+        g_testEnv.getAgentArgs("web-01", "web01-secret-token",
                                "web-server-01", "10.10.0.11");
     FUNC_ASSERT_TRUE(agent1.start(g_testEnv.getAgentBinary(), args1));
 
     std::vector<std::string> args2 =
-        g_testEnv.getAgentArgs("web-02", g_testEnv.getClusterToken(),
+        g_testEnv.getAgentArgs("web-02", "web02-secret-token",
                                "web-server-02", "10.10.0.12");
     FUNC_ASSERT_TRUE(agent2.start(g_testEnv.getAgentBinary(), args2));
 
     std::vector<std::string> args3 =
-        g_testEnv.getAgentArgs("db-01", g_testEnv.getClusterToken(),
+        g_testEnv.getAgentArgs("db-01", "db01-secret-token",
                                "db-server-01", "10.10.0.13");
     FUNC_ASSERT_TRUE(agent3.start(g_testEnv.getAgentBinary(), args3));
     
@@ -167,8 +166,7 @@ FUNC_TEST_WITH_TIMEOUT(security_invalid_token, "集成测试", 30) {
     FUNC_ASSERT_TRUE(g_testEnv.isServerRunning());
     
     // 启动 Agent 使用错误的 token
-    ProcessManager badAgent;
-    g_testEnv.registerProcess(&badAgent);
+    auto& badAgent = g_testEnv.createProcess();
     std::vector<std::string> args =
         g_testEnv.getAgentArgs("web-01", "wrong-token",
                                "web-server-01", "10.10.0.11");

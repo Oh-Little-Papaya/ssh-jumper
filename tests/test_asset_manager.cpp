@@ -452,11 +452,8 @@ TEST(asset_manager_invalid_max_sessions_value, "资产管理") {
     file << "max_sessions = invalid-value\n";
     file.close();
 
-    ASSERT_TRUE(manager.loadUserPermissions(testFile));
-
-    auto perm = manager.getUserPermission("developer");
-    ASSERT_TRUE(perm.has_value());
-    ASSERT_EQ(10, perm->maxSessions);
+    ASSERT_FALSE(manager.loadUserPermissions(testFile));
+    ASSERT_FALSE(manager.getUserPermission("developer").has_value());
     return true;
 }
 

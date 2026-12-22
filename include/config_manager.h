@@ -21,6 +21,9 @@ struct SSHConfig {
     bool permitRootLogin = false;
     int maxAuthTries = 3;
     int idleTimeout = 300;
+    int ioThreads = 4;
+    int queueTimeoutMs = 5000;
+    int queueCapacity = 256;
 };
 
 // ============================================
@@ -62,6 +65,8 @@ struct LoggingConfig {
     std::string logFile = "/var/log/ssh_jump/server.log";
     std::string auditLog = "/var/log/ssh_jump/audit.log";
     bool sessionRecording = true;
+    bool recordingRequired = false;
+    bool recordInput = false;
     std::string sessionPath = "/var/log/ssh_jump/sessions/";
 };
 
@@ -168,6 +173,11 @@ public:
     bool updateUser(const std::string& username, const std::function<bool(UserAuthInfo&)>& updater);
     bool deleteUser(const std::string& username);
     bool persistUsers();
+    bool changeRequiredPassword(const std::string& username, const std::string& previousHash,
+                                const std::string& password);
+    bool grantApproval(const std::string& username, const std::string& assetId);
+    bool acquireSession(const std::string& username, const std::string& assetId, int limit, bool approval);
+    void releaseSession(const std::string& username);
     
     // 验证配置
     bool validate();
@@ -200,6 +210,9 @@ private:
 
     // 服务器配置
     ServerConfig serverConfig_;
+    std::unordered_map<std::string, size_t> activeSessions_;
+    std::unordered_map<std::string, std::unordered_map<std::string,
+        std::chrono::steady_clock::time_point>> approvals_;
     mutable std::shared_mutex configMutex_;  // 读写锁保护 serverConfig_
 };
 

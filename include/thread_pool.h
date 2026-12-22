@@ -15,14 +15,14 @@ namespace sshjump {
 // ============================================
 class ThreadPool : public NonCopyable {
 public:
-    explicit ThreadPool(size_t numThreads = DEFAULT_THREAD_POOL_SIZE);
+    explicit ThreadPool(size_t numThreads = DEFAULT_THREAD_POOL_SIZE, size_t capacity = 256);
     ~ThreadPool();
     
     // 启动线程池
     void start();
     
     // 停止线程池
-    void stop();
+    void stop(bool drain = true);
     
     // 提交任务（线程池已停止时返回 false，任务不会被执行，
     // 调用方需自行处理任务持有的资源）
@@ -37,6 +37,7 @@ private:
     
     // 线程数量
     size_t numThreads_;
+    size_t capacity_;
     
     // 工作线程
     std::vector<std::thread> workers_;

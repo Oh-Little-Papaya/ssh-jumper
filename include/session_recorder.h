@@ -7,6 +7,7 @@
 #define SSH_JUMP_SESSION_RECORDER_H
 
 #include <fstream>
+#include <cstdio>
 
 #include "common.h"
 
@@ -116,7 +117,9 @@ class SessionRecorder : public NonCopyable {
   std::string recordFilePath_;
 
   // 录制文件流
-  std::ofstream recordFile_;
+  std::FILE* recordFile_ = nullptr;
+  void writeBytes(const char* data, size_t size);
+  bool commitRecord();
 
   // 是否正在录制
   std::atomic<bool> recording_;

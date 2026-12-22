@@ -5,7 +5,7 @@
 SSH Jump Server 是一个轻量级跳板机系统，包含服务端（`ssh_jump_server`）与 Agent（`ssh_jump_agent`），用于统一接入和管理内网主机。
 
 - 统一 SSH 入口：用户只需连接 jump-server，即可访问后端资产。
-- Agent 自动接入：子节点通过集群 token 注册到服务端。
+- Agent 使用独立凭据注册。共享注册需要显式开启。
 - 资产目录与选择：支持交互式菜单和按资产名直连两种访问方式。
 - 运行时集群管理：`ssh_jump_cluster_admin_tool` 同时支持用户和集群节点 CRUD。
 - 安全增强：管理 token 与集群 token 分离、无默认弱口令、管理请求与 agent 注册负载加密传输；控制通道可选 TLS 1.2+ 传输层加密。
@@ -15,7 +15,7 @@ SSH Jump Server 是一个轻量级跳板机系统，包含服务端（`ssh_jump_
 一键安装整个项目（自动安装 Folly、编译并安装二进制）：
 
 ```bash
-git clone <repository-url>
+git clone https://github.com/Oh-Little-Papaya/ssh-jumper.git
 cd ssh-jumper
 ./scripts/install_project.sh
 ```
@@ -23,100 +23,73 @@ cd ssh-jumper
 说明：
 - 安装完成后可直接使用 `/usr/local/bin/ssh_jump_server` 与 `/usr/local/bin/ssh_jump_agent`。
 
-## 2) 启动 jump-server
+## 2) 准备配置
+
+**升级前请阅读[首次部署与升级](docs/quickstart.md)**。服务要求有效的权限文件、持久化用户库、独立管理凭据和默认目标用户。访问目标还需要目标登录凭据和经过核对的主机公钥。已有用户库优先，原来的初始化参数不会覆盖它。
+
+```ini
+[user:ops]
+allowed_assets = web-01
+target_user = deploy
+max_sessions = 3
+need_approval = false
+```
+
+将这段规则放入 `/etc/ssh_jump/user_permissions.conf`。在跳板机和目标机分别执行下列命令。证书路径和节点凭据的准备方法见[快速开始](docs/quickstart.md)。
 
 ```bash
-ssh_jump_server \
-  -p 2222 \
-  -a 8888 \
-  --listen-address 0.0.0.0 \
-  --cluster-listen-address 0.0.0.0 \
-  --token-file /etc/ssh_jump/cluster_token \
+ssh_jump_server -p 2222 -a 8888 \
+  --users-file /etc/ssh_jump/users.conf \
+  --permissions-file /etc/ssh_jump/user_permissions.conf \
+  --agent-token-file /etc/ssh_jump/agent_tokens.conf \
   --admin-token-file /etc/ssh_jump/admin_token \
-  --host-key-path /etc/ssh_jump/host_key \
-  --user admin:<GENERATE_STRONG_PASSWORD> \
-  --default-target-user root
+  --cluster-tls-cert /etc/ssh_jump/cluster_cert.pem \
+  --cluster-tls-key /etc/ssh_jump/cluster_key.pem \
+  --host-key-path /var/lib/ssh_jump/host_key \
+  --default-target-user deploy \
+  --default-target-private-key /etc/ssh_jump/target_key \
+  --default-target-key-password-file /etc/ssh_jump/target_key.pass \
+  --target-known-hosts-file /etc/ssh_jump/target_known_hosts \
+  --recording required --session-path /var/log/ssh_jump/sessions
 ```
-
-说明：
-- `--token-file` 指向仅用于 Agent 注册认证的集群 token 文件；也可用环境变量 `SSH_JUMP_CLUSTER_TOKEN`。
-- `--admin-token-file` 指向仅用于运行时管理接口认证（`ssh_jump_cluster_admin_tool`）的 admin token 文件；也可用环境变量 `SSH_JUMP_ADMIN_TOKEN`。
-- `--host-key-path` 指向持久化 SSH 主机密钥；如文件不存在，服务端会自动生成并设置为 `0600`。
-- 控制通道支持 `--cluster-tls-cert`/`--cluster-tls-key` 启用 TLS，Agent/管理工具通过 `--cluster-tls`/`--tls-ca` 连接。
-- 启动时必须通过 `--user` 或 `--user-hash` 提供至少一个账户，不再自动创建历史默认弱口令账户。
-- 实际部署时请将 token 文件内容与 `<GENERATE_STRONG_PASSWORD>` 设为强随机值，不要提交到代码仓库或 systemd 单元文件中。
-- 默认并发上限 10000（`--max-connections` 可调）；按 IP 限流可用 `--max-connections-per-minute <n>`（默认 0 不限）。
-
-## 3) 启动 jump-agent
 
 ```bash
-ssh_jump_agent \
-  -s <jump-server-ip> \
-  -p 8888 \
-  -i web-server-01 \
-  -t <CLUSTER_TOKEN> \
-  -n web-server-01
+ssh_jump_agent -s jump.example.com -p 8888 -i web-01 -n web-01.internal \
+  --token-file /etc/ssh_jump/node_token \
+  --cluster-tls --cluster-tls-ca /etc/ssh_jump/ca.pem \
+  --forward-task-threads 4 --bridge-idle-timeout-seconds 300
 ```
 
-## 4) SSH 登录
+## 3) 登录与管理
 
 ```bash
-# 交互菜单
-ssh -p 2222 admin@<jump-server-ip>
-
-# 直接指定资产
-ssh -p 2222 admin@<jump-server-ip> web-server-01
+ssh -p 2222 ops@jump.example.com
+ssh -t -p 2222 ops@jump.example.com web-01
+ssh -t -p 2222 ops@jump.example.com @1
 ```
 
-## 5) 用户与集群节点管理（运行时 CRUD）
-
-`ssh_jump_cluster_admin_tool` 可以直接管理用户和节点。
-
-### 5.1 用户管理
+管理工具使用单独的管理凭据。下面用 Bash 数组复用连接参数，按需选择操作。
 
 ```bash
-# 列表
-ssh_jump_cluster_admin_tool --server 127.0.0.1 --port 8888 --admin-token <ADMIN_TOKEN> --list-users
-
-# 新增（明文密码由服务端加密保存）
-ssh_jump_cluster_admin_tool --server 127.0.0.1 --port 8888 --admin-token <ADMIN_TOKEN> \
-  --add-user ops --password '<GENERATE_STRONG_PASSWORD>' --must-change
-
-# 查询
-ssh_jump_cluster_admin_tool --server 127.0.0.1 --port 8888 --admin-token <ADMIN_TOKEN> --get-user ops
-
-# 更新（改密/启用禁用/公钥）
-ssh_jump_cluster_admin_tool --server 127.0.0.1 --port 8888 --admin-token <ADMIN_TOKEN> \
-  --update-user ops --password '<GENERATE_STRONG_PASSWORD>' --enabled
-
-# 删除
-ssh_jump_cluster_admin_tool --server 127.0.0.1 --port 8888 --admin-token <ADMIN_TOKEN> --delete-user ops
+admin=(ssh_jump_cluster_admin_tool --server jump.example.com --port 8888 \
+  --admin-token-file /etc/ssh_jump/admin_token --tls-ca /etc/ssh_jump/ca.pem)
+"${admin[@]}" --list-users
+"${admin[@]}" --get-user ops
+"${admin[@]}" --update-user ops --password-file /etc/ssh_jump/new_password --must-change
+"${admin[@]}" --list-nodes
+"${admin[@]}" --get-node web-01
+"${admin[@]}" --approve-session ops web-01
 ```
 
-### 5.2 节点管理
+`--add-user`、`--update-user` 支持 `--password-file`。`--add-node`、`--update-node` 支持 `--node-token-file`。删除前先用对应的 `--get-user` 或 `--get-node` 核对身份。一次性审批仅在 `need_approval = true` 时消费，不能扩大资产授权范围。
+
+## 4) 验证与运维
 
 ```bash
-# 列表
-ssh_jump_cluster_admin_tool --server 127.0.0.1 --port 8888 --admin-token <ADMIN_TOKEN> --list-nodes
-
-# 新增
-ssh_jump_cluster_admin_tool --server 127.0.0.1 --port 8888 --admin-token <ADMIN_TOKEN> \
-  --add-node web-01 --ip 10.0.0.21 --node-token <NODE_TOKEN> --hostname web-server-01
-
-# 查询
-ssh_jump_cluster_admin_tool --server 127.0.0.1 --port 8888 --admin-token <ADMIN_TOKEN> --get-node web-01
-
-# 更新
-ssh_jump_cluster_admin_tool --server 127.0.0.1 --port 8888 --admin-token <ADMIN_TOKEN> \
-  --update-node web-01 --ip 10.0.0.22 --hostname web-server-01-new
-
-# 删除
-ssh_jump_cluster_admin_tool --server 127.0.0.1 --port 8888 --admin-token <ADMIN_TOKEN> --delete-node web-01
+cmake -S . -B build -DENABLE_FOLLY=OFF -DBUILD_TESTING=ON -DBUILD_BENCHMARKS=ON
+cmake --build build -j4
+ctest --test-dir build --output-on-failure
+./build/ssh_jump_perf_bench --tasks 10000 --rounds 3
 ```
 
-说明：
-- 该工具直接与运行中的 `ssh_jump_server` 通信。
-- 管理请求使用 `--admin-token` 加密封装后传输。
-- 节点返回数据不再暴露 node token；用户返回数据不再回显公钥原文。
-- 运行时对用户和节点的增删改会持久化到用户文件与 agent token 文件；默认路径分别是 `/etc/ssh_jump/users.conf` 与 `/etc/ssh_jump/agent_tokens.conf`，也可通过 `--users-file` 和 `--agent-token-file` 指定。
-- 使用 `--user` 或 `--user-hash` 启动引导的账户也会写入用户文件，便于后续重启继续使用。
+详见[配置](docs/configuration.md)、[部署](docs/deployment.md)、[架构](docs/architecture.md)、[协议](docs/protocol.md)、[性能与回归测试](docs/performance.md)和 [Docker 测试环境](docker/README.md)。

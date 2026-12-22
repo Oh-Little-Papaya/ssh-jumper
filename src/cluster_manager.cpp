@@ -465,7 +465,11 @@ int AgentConnection::onRead() {
       return -1;
     }
 
-    handleMessage(msg);
+    try {
+      handleMessage(msg);
+    } catch (const nlohmann::json::exception&) {
+      sendResponse(false, "Invalid control message");
+    }
     readBuffer_.retrieve(frameSize);
   }
 
@@ -625,8 +629,7 @@ void AgentConnection::handleRegister(const std::string& payload) {
     // Agent A 用自己的 token 注册成 Agent B 的身份，劫持发往 B 的转发请求）。
     const std::string decryptedAgentId =
         trimString(registerJson.value("agentId", ""));
-    if (!agentIdHint.empty() && !decryptedAgentId.empty() &&
-        decryptedAgentId != agentIdHint) {
+    if (agentIdHint.empty() || decryptedAgentId != agentIdHint) {
       LOG_WARN("Decrypted agentId (" + decryptedAgentId +
                ") does not match hint (" + agentIdHint + "), rejecting");
       sendResponse(false, "Unauthorized");
@@ -634,6 +637,9 @@ void AgentConnection::handleRegister(const std::string& payload) {
     }
     if (registerJson.value("authToken", "").empty()) {
       registerJson["authToken"] = tokenUsed;
+    } else if (!timingSafeEqual(registerJson.value("authToken", ""), tokenUsed)) {
+      sendResponse(false, "Unauthorized");
+      return;
     }
   } catch (const std::exception&) {
     sendResponse(false, "Invalid register payload");
@@ -694,8 +700,15 @@ void AgentConnection::handleRegister(const std::string& payload) {
 
   // 设置连接 fd 并注册
   info.controlFd = fd_;
-  if (manager_->registerAgent(info, fd_)) {
-    agentId_ = info.agentId;
+  if (info.controlFd >= 0 && agentId_.empty() && manager_->registerAgent(info, info.controlFd)) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (fd_ < 0) {
+        manager_->unregisterAgentByConnection(info.agentId, info.controlFd);
+        return;
+      }
+      agentId_ = info.agentId;
+    }
     LOG_INFO("Agent registered: " + agentId_ + " (" + info.hostname +
              "), services: " + std::to_string(info.services.size()));
     sendSecureResponse(true, "Registered successfully", responseToken);
@@ -706,12 +719,12 @@ void AgentConnection::handleRegister(const std::string& payload) {
 }
 
 void AgentConnection::handleHeartbeat(const std::string& /*payload*/) {
-  if (agentId_.empty() || manager_ == nullptr || !manager_->getAgent(agentId_)) {
+  const int fd = fd_.load();
+  if (fd < 0 || agentId_.empty() || !manager_ || !manager_->updateHeartbeat(agentId_, fd)) {
     sendResponse(false, "Not registered");
     return;
   }
 
-  manager_->updateHeartbeat(agentId_);
   auto agent = manager_->getAgent(agentId_);
   if (!agent || agent->authToken.empty()) {
     sendResponse(true, "Heartbeat received");
@@ -729,8 +742,8 @@ void AgentConnection::handleUnregister(const std::string& /*payload*/) {
       responseToken = agent->authToken;
     }
   }
-  if (!agentId_.empty()) {
-    manager_->unregisterAgent(agentId_);
+  if (int fd = fd_.load(); fd >= 0 && !agentId_.empty() && manager_) {
+    manager_->unregisterAgentByConnection(agentId_, fd);
   }
   if (!responseToken.empty()) {
     sendSecureResponse(true, "Unregistered successfully", responseToken);
@@ -851,6 +864,14 @@ void AgentConnection::handleCommand(const std::string& payload) {
       resp["nodes"].push_back(nodeToJson(node));
     }
     sendResponse(true, resp.dump());
+    return;
+  }
+
+  if (op == "approve_session") {
+    const auto user = trimString(req.value("username", ""));
+    const auto id = trimString(req.value("agentId", ""));
+    const bool granted = ConfigManager::getInstance().grantApproval(user, id);
+    sendResponse(granted, granted ? "Approved once for 5 minutes" : "Cannot approve session");
     return;
   }
 
@@ -1149,7 +1170,7 @@ void AgentConnection::close() {
     tlsToClose = std::move(tls_);
 
     agentToUnregister = agentId_;
-    agentId_.clear();
+    // The event-loop owner assigns the ID once. Late callbacks see a closed fd.
     writeEventEnabled_ = false;
     writeNeedsRetry_ = false;
   }
@@ -1410,7 +1431,8 @@ void ClusterManager::stop() {
 }
 
 bool ClusterManager::registerAgent(const AgentInfo& info, int controlFd) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::unique_lock<std::mutex> lock(mutex_);
+  if (info.agentId.empty() || info.authToken.empty()) return false;
 
   // 查找预配置
   auto configIt = agentConfigs_.find(info.agentId);
@@ -1422,7 +1444,8 @@ bool ClusterManager::registerAgent(const AgentInfo& info, int controlFd) {
   std::string effectiveHostname = info.hostname;
   std::vector<ServiceInfo> effectiveServices = info.services;
 
-  if (!sharedToken_.empty() && timingSafeEqual(info.authToken, sharedToken_)) {
+  if (configIt == agentConfigs_.end() && tokenIt == agentTokens_.end() &&
+      !sharedToken_.empty() && timingSafeEqual(info.authToken, sharedToken_)) {
     tokenValid = true;
     LOG_INFO("Agent " + info.agentId +
              " authenticated by shared cluster token");
@@ -1492,6 +1515,12 @@ bool ClusterManager::registerAgent(const AgentInfo& info, int controlFd) {
   agent->lastHeartbeat = std::chrono::steady_clock::now();
   agent->controlFd = controlFd;
 
+  std::shared_ptr<AgentConnection> replaced;
+  auto prior = agentConnections_.find(info.agentId);
+  if (prior != agentConnections_.end() && prior->second->getFd() != controlFd) {
+    replaced = std::move(prior->second);
+    agentConnections_.erase(prior);
+  }
   agents_[info.agentId] = agent;
   hostnameToAgentId_[agent->hostname] = info.agentId;
 
@@ -1504,6 +1533,8 @@ bool ClusterManager::registerAgent(const AgentInfo& info, int controlFd) {
     }
   }
 
+  lock.unlock();
+  if (replaced) replaced->close();
   LOG_INFO("Agent registered: " + info.agentId + " (" + agent->hostname +
            ") at " + agent->ipAddress);
   return true;
@@ -1530,25 +1561,34 @@ void ClusterManager::unregisterAgentByConnection(const std::string& agentId,
     return;
   }
 
-  if (it->second->controlFd >= 0) {
-    pendingConnections_.erase(it->second->controlFd);
-    pendingSince_.erase(it->second->controlFd);
+  // An explicit UNREGISTER may still have a response in flight. Keep the
+  // socket tracked until close() removes its event handler. Otherwise the
+  // event loop can outlive the manager and call a dangling owner on teardown.
+  auto connection = agentConnections_.find(agentId);
+  if (connection != agentConnections_.end()) {
+    const int fd = connection->second->getFd();
+    if (fd >= 0) {
+      pendingConnections_[fd] = connection->second;
+      pendingSince_[fd] = std::chrono::steady_clock::now();
+    }
+    agentConnections_.erase(connection);
   }
-  agentConnections_.erase(agentId);
   it->second->isOnline = false;
   hostnameToAgentId_.erase(it->second->hostname);
   agents_.erase(it);
   LOG_INFO("Agent unregistered: " + agentId);
 }
 
-void ClusterManager::updateHeartbeat(const std::string& agentId) {
+bool ClusterManager::updateHeartbeat(const std::string& agentId, int controlFd) {
   std::lock_guard<std::mutex> lock(mutex_);
 
   auto it = agents_.find(agentId);
-  if (it != agents_.end()) {
+  if (it != agents_.end() && (controlFd < 0 || it->second->controlFd == controlFd)) {
     it->second->lastHeartbeat = std::chrono::steady_clock::now();
     it->second->consecutiveFailures = 0;
+    return true;
   }
+  return false;
 }
 
 std::shared_ptr<AgentInfo> ClusterManager::getAgent(
@@ -1557,7 +1597,7 @@ std::shared_ptr<AgentInfo> ClusterManager::getAgent(
 
   auto it = agents_.find(agentId);
   if (it != agents_.end()) {
-    return it->second;
+    return std::make_shared<AgentInfo>(*it->second);
   }
 
   return nullptr;
@@ -1569,7 +1609,8 @@ std::shared_ptr<AgentInfo> ClusterManager::findAgentByHostname(
 
   auto it = hostnameToAgentId_.find(hostname);
   if (it != hostnameToAgentId_.end()) {
-    return agents_[it->second];
+    auto agent = agents_.find(it->second);
+    if (agent != agents_.end()) return std::make_shared<AgentInfo>(*agent->second);
   }
 
   return nullptr;
@@ -1581,7 +1622,7 @@ std::vector<std::shared_ptr<AgentInfo>> ClusterManager::getAllAgents() {
   std::vector<std::shared_ptr<AgentInfo>> result;
   result.reserve(agents_.size());
   for (const auto& pair : agents_) {
-    result.push_back(pair.second);
+    result.push_back(std::make_shared<AgentInfo>(*pair.second));
   }
 
   return result;
@@ -1608,10 +1649,6 @@ bool ClusterManager::verifyAgentToken(const std::string& agentId,
 
   std::lock_guard<std::mutex> lock(mutex_);
 
-  if (!sharedToken_.empty() && timingSafeEqual(sharedToken_, token)) {
-    return true;
-  }
-
   // 先检查完整配置
   auto configIt = agentConfigs_.find(agentId);
   if (configIt != agentConfigs_.end()) {
@@ -1624,7 +1661,7 @@ bool ClusterManager::verifyAgentToken(const std::string& agentId,
     return timingSafeEqual(tokenIt->second, token);
   }
 
-  return false;
+  return !agentId.empty() && !sharedToken_.empty() && timingSafeEqual(sharedToken_, token);
 }
 
 bool ClusterManager::validateAdminToken(const std::string& token) const {
@@ -1676,17 +1713,17 @@ bool ClusterManager::decryptAgentPayload(const std::string& agentIdHint,
 
   if (!agentIdHint.empty()) {
     auto configIt = agentConfigs_.find(agentIdHint);
-    if (configIt != agentConfigs_.end() && tryDecrypt(configIt->second.token)) {
-      return true;
+    if (configIt != agentConfigs_.end()) {
+      return tryDecrypt(configIt->second.token);
     }
 
     auto simpleIt = agentTokens_.find(agentIdHint);
-    if (simpleIt != agentTokens_.end() && tryDecrypt(simpleIt->second)) {
-      return true;
+    if (simpleIt != agentTokens_.end()) {
+      return tryDecrypt(simpleIt->second);
     }
   }
 
-  if (tryDecrypt(sharedToken_)) {
+  if (!agentIdHint.empty() && tryDecrypt(sharedToken_)) {
     return true;
   }
 
@@ -1890,7 +1927,9 @@ bool ClusterManager::deleteConfiguredAgent(const std::string& agentId) {
 }
 
 int ClusterManager::establishForwardConnection(const std::string& agentId,
-                                               int targetPort) {
+                                               int targetPort,
+                                               const std::string& expectedHost,
+                                               const std::atomic<bool>* cancelled) {
   std::shared_ptr<AgentInfo> agent;
   std::shared_ptr<AgentConnection> controlConn;
 
@@ -1903,7 +1942,17 @@ int ClusterManager::establishForwardConnection(const std::string& agentId,
       return -1;
     }
 
-    agent = it->second;
+    agent = std::make_shared<AgentInfo>(*it->second);
+    if (!expectedHost.empty()) {
+      int sshPort = 22;
+      for (const auto& service : agent->services) {
+        if (service.type == "ssh") {
+          sshPort = service.port;
+          break;
+        }
+      }
+      if (agent->hostname != expectedHost || sshPort != targetPort) return -1;
+    }
 
     auto connIt = agentConnections_.find(agentId);
     if (connIt != agentConnections_.end()) {
@@ -1949,6 +1998,7 @@ int ClusterManager::establishForwardConnection(const std::string& agentId,
 
     for (int attempt = 1;
          reverseTunnelAvailable && attempt <= maxAttempts; ++attempt) {
+      if (cancelled && *cancelled) return -1;
       const unsigned sequence = reverseTunnelPortCursor_.fetch_add(1);
       // 无符号算术自动处理回绕；portRangeSize 已确保 > 0。
       const unsigned offset =
@@ -2047,7 +2097,12 @@ int ClusterManager::establishForwardConnection(const std::string& agentId,
         }
 
         struct pollfd pfd{listenFd, POLLIN, 0};
-        const int pollRet = poll(&pfd, 1, remainingMs);
+        if (cancelled && *cancelled) {
+          closeSocket(listenFd);
+          return -1;
+        }
+        const int pollRet = poll(&pfd, 1, cancelled ? std::min(100, remainingMs) : remainingMs);
+        if (pollRet == 0 && cancelled) continue;
         if (pollRet == 0) {
           lastReverseFailure = "accept_timeout";
           LOG_WARN("Reverse tunnel attempt " + std::to_string(attempt) + "/" +
@@ -2157,6 +2212,7 @@ int ClusterManager::establishForwardConnection(const std::string& agentId,
   }
 
   // 回退到直连模式（兼容无 NAT 场景）
+  if (cancelled && *cancelled) return -1;
   const std::string targetIp = agent->ipAddress;
   if (targetIp.empty()) {
     LOG_ERROR("Agent has no IP address for direct connect: " + agentId);
@@ -2333,6 +2389,11 @@ bool ClusterManager::loadAgentTokens(const std::string& configPath) {
   std::string line;
   AgentTokenConfig currentConfig;
   bool inAgentSection = false;
+  auto saveSection = [&] {
+    if (!inAgentSection) return true;
+    return currentConfig.isValid() && !loadedTokens.count(currentConfig.agentId) &&
+           loadedConfigs.emplace(currentConfig.agentId, currentConfig).second;
+  };
 
   while (std::getline(file, line)) {
     line = trimString(line);
@@ -2345,20 +2406,16 @@ bool ClusterManager::loadAgentTokens(const std::string& configPath) {
     // 检查是否是节开始 [agent:agent_id]
     if (line[0] == '[' && line[line.size() - 1] == ']') {
       // 保存上一个配置
-      if (inAgentSection && currentConfig.isValid()) {
-        loadedConfigs[currentConfig.agentId] = currentConfig;
-        LOG_DEBUG("Loaded agent config: " + currentConfig.agentId +
-                  " (IP: " + currentConfig.ipAddress + ")");
-      }
+      if (!saveSection()) return false;
 
       // 解析新节
       std::string section = line.substr(1, line.size() - 2);
       if (section.substr(0, 6) == "agent:") {
         inAgentSection = true;
         currentConfig = AgentTokenConfig();  // 重置
-        currentConfig.agentId = section.substr(6);
+        currentConfig.agentId = trimString(section.substr(6));
       } else {
-        inAgentSection = false;
+        return false;
       }
       continue;
     }
@@ -2366,12 +2423,13 @@ bool ClusterManager::loadAgentTokens(const std::string& configPath) {
     // 在 agent 节内解析键值对
     if (inAgentSection) {
       size_t pos = line.find('=');
-      if (pos == std::string::npos) continue;
+      if (pos == std::string::npos) return false;
 
       std::string key = trimString(line.substr(0, pos));
       std::string value = trimString(line.substr(pos + 1));
 
       if (key == "token") {
+        if (!currentConfig.token.empty() || value.empty()) return false;
         currentConfig.token = value;
       } else if (key == "ip") {
         currentConfig.ipAddress = value;
@@ -2380,36 +2438,32 @@ bool ClusterManager::loadAgentTokens(const std::string& configPath) {
       } else if (key == "service") {
         // 解析服务规格: name:type:port[:description]
         auto parts = splitString(value, ':');
-        if (parts.size() >= 3) {
+        if (parts.size() < 3) return false;
+        {
           ServiceInfo svc;
           svc.name = parts[0];
           svc.type = parts[1];
-          const int parsedPort = safeStringToInt(parts[2], 22);
-          // 校验端口范围；非法值回退到默认 SSH 端口而非放行 0
-          svc.port = (parsedPort > 0 && parsedPort <= 65535) ? parsedPort : 22;
+          svc.port = safeStringToInt(parts[2], 0);
+          if (svc.port < 1 || svc.port > 65535) return false;
           if (parts.size() > 3) {
             svc.description = parts[3];
           }
           currentConfig.services.push_back(svc);
         }
+      } else {
+        return false;
       }
     } else {
       // 简单格式: agent_id = token
       size_t pos = line.find('=');
-      if (pos != std::string::npos) {
-        std::string agentId = trimString(line.substr(0, pos));
-        std::string token = trimString(line.substr(pos + 1));
-        if (!agentId.empty() && !token.empty()) {
-          loadedTokens[agentId] = token;
-        }
-      }
+      if (pos == std::string::npos) return false;
+      const auto id = trimString(line.substr(0, pos));
+      const auto secret = trimString(line.substr(pos + 1));
+      if (id.empty() || secret.empty() || !loadedTokens.emplace(id, secret).second) return false;
     }
   }
 
-  // 保存最后一个配置
-  if (inAgentSection && currentConfig.isValid()) {
-    loadedConfigs[currentConfig.agentId] = currentConfig;
-  }
+  if (file.bad() || !saveSection()) return false;
 
   size_t totalConfigs = 0;
   size_t totalSimple = 0;

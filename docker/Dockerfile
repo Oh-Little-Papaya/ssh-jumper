@@ -65,7 +65,7 @@ ENV PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:/usr/local/lib/x86_64-linux-gnu/pkg
 ARG PROJECT_ENABLE_FOLLY=ON
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libssh-dev \
+    libssh-dev python3 \
     nlohmann-json3-dev \
     && rm -rf /var/lib/apt/lists/*
 
@@ -80,6 +80,7 @@ RUN if [ -f /usr/lib/x86_64-linux-gnu/libgflags.so ] && [ ! -e /usr/lib/x86_64-l
     rm -rf build && mkdir -p build && cd build && \
     cmake -G Ninja \
       -DCMAKE_BUILD_TYPE=Release \
+      -DBUILD_BENCHMARKS=ON \
       -DENABLE_FOLLY=${PROJECT_ENABLE_FOLLY} \
       -DCMAKE_PREFIX_PATH=/usr/local \
       .. 2>&1 | tee /tmp/cmake.log && \

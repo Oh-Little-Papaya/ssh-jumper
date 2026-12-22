@@ -8,6 +8,7 @@
 
 #include "func_test_framework.h"
 #include <fstream>
+#include <memory>
 #include <thread>
 #include <atomic>
 #include <csignal>
@@ -77,7 +78,7 @@ struct TestConfig {
     
     TestConfig() {
         const std::string binDir = executableDir();
-        workDir = "/tmp/ssh_jump_func_test";
+        workDir = "/tmp/ssh_jump_func_test_" + std::to_string(getpid());
         serverBinary = (fs::path(binDir) / "ssh_jump_server").string();
         agentBinary = (fs::path(binDir) / "ssh_jump_agent").string();
         adminBinary = (fs::path(binDir) / "ssh_jump_cluster_admin_tool").string();
@@ -226,7 +227,7 @@ public:
         // 停止所有进程（包括测试内额外注册的进程）
         stopServer();
         stopAgent();
-        for (auto* pm : extraProcesses_) {
+        for (const auto& pm : extraProcesses_) {
             if (pm) {
                 pm->stop();
             }
@@ -348,10 +349,9 @@ public:
     }
 
     // 注册额外的子进程，确保 cleanup 时一起停止
-    void registerProcess(ProcessManager* pm) {
-        if (pm) {
-            extraProcesses_.push_back(pm);
-        }
+    ProcessManager& createProcess() {
+        extraProcesses_.push_back(std::make_unique<ProcessManager>());
+        return *extraProcesses_.back();
     }
 
     // 等待集群端口可连接（服务器 readiness probe）
@@ -540,6 +540,8 @@ private:
             "--token", config_.clusterToken,
             "--admin-token", config_.adminToken,
             "--host-key-path", config_.workDir + "/etc/host_key",
+            "--permissions-file", config_.workDir + "/etc/user_permissions.conf",
+            "--session-path", config_.workDir + "/log/sessions",
             "--users-file", config_.workDir + "/etc/users.conf",
             "--agent-token-file", config_.workDir + "/etc/agent_tokens.conf",
             "--pid-file", config_.workDir + "/run/ssh_jump.pid",
@@ -634,7 +636,7 @@ private:
     TestConfig config_;
     ProcessManager serverProcess_;
     ProcessManager agentProcess_;
-    std::vector<ProcessManager*> extraProcesses_;
+    std::vector<std::unique_ptr<ProcessManager>> extraProcesses_;
 
     // 集群控制通道 TLS 测试证书路径
     std::string clusterCaFile_;

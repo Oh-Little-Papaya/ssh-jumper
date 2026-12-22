@@ -75,110 +75,52 @@ rm -rf /tmp/ssh_jump_build
 
 ### 4. 准备运行参数
 
-`ssh_jump_server` 现在是纯 CLI 参数驱动，不再读取任何配置文件。
-
-建议将运行参数固定在 systemd `ExecStart`（见下一节），至少配置：
-- `--token`（集群共享 token）
-- `--admin-token`（管理接口 token）
-- `--host-key-path`（持久化 SSH 主机密钥路径，建议固定）
-- `--user` / `--user-hash`（必填，可重复）
-- `--child-node`（可选，可重复）
-
-手动启动示例：
-
-```bash
-/opt/ssh_jump/ssh_jump_server \
-  -p 2222 \
-  -a 8888 \
-  --listen-address 0.0.0.0 \
-  --cluster-listen-address 0.0.0.0 \
-  --token <CLUSTER_TOKEN> \
-  --admin-token <ADMIN_TOKEN> \
-  --user admin:<GENERATE_STRONG_PASSWORD> \
-  --child-node public-mgr-01:jump.example.com:2222:8888:public-mgr-01 \
-  --default-target-user root
-```
-
-**安全提示：** `<CLUSTER_TOKEN>`、`<ADMIN_TOKEN>` 和 `<GENERATE_STRONG_PASSWORD>` 必须替换为强随机值，禁止将真实 secret 提交到代码仓库或 systemd 单元文件中。生产环境请通过 `EnvironmentFile` 注入（见下节）。
+按[快速开始](quickstart.md)配置持久化用户库、独立节点凭据、明确的资产授权、目标登录私钥、目标 known_hosts 和控制面 TLS 证书。先用服务账户前台启动核对文件权限。旧版升级请先完成文末的迁移检查。
 
 ### 5. Systemd 服务配置
 
-创建环境文件 `/etc/ssh_jump/server.env`（权限 `0600`）：
-
-```bash
-sudo install -m 0600 /dev/null /etc/ssh_jump/server.env
-sudo cat > /etc/ssh_jump/server.env << 'EOF'
-CLUSTER_TOKEN=<GENERATE_STRONG_RANDOM_TOKEN>
-ADMIN_TOKEN=<GENERATE_STRONG_RANDOM_TOKEN>
-BOOTSTRAP_ADMIN_PASSWORD=<GENERATE_STRONG_PASSWORD>
-EOF
-sudo chmod 600 /etc/ssh_jump/server.env
-sudo chown sshjump:sshjump /etc/ssh_jump/server.env
-```
-
-创建服务文件 `/etc/systemd/system/ssh-jump-server.service`：
+服务端 `/etc/systemd/system/ssh-jump-server.service` 示例使用本机服务账户 `sshjump`。服务需要写入用户及节点文件的父目录，建议将运行时可变文件与只读凭据分别挂载。
 
 ```ini
 [Unit]
 Description=SSH Jump Server
-After=network.target
+After=network-online.target
 
 [Service]
-Type=simple
 User=sshjump
 Group=sshjump
-EnvironmentFile=/etc/ssh_jump/server.env
-ExecStart=/opt/ssh_jump/ssh_jump_server -p 2222 -a 8888 --listen-address 0.0.0.0 --cluster-listen-address 0.0.0.0 --token ${CLUSTER_TOKEN} --admin-token ${ADMIN_TOKEN} --host-key-path /etc/ssh_jump/host_key --user admin:${BOOTSTRAP_ADMIN_PASSWORD} --default-target-user root
-ExecReload=/bin/kill -HUP $MAINPID
-KillMode=process
+UMask=0077
+RuntimeDirectory=ssh_jump
+ExecStart=/opt/ssh_jump/ssh_jump_server -p 2222 -a 8888 --users-file /etc/ssh_jump/users.conf --permissions-file /etc/ssh_jump/user_permissions.conf --agent-token-file /etc/ssh_jump/agent_tokens.conf --admin-token-file /etc/ssh_jump/admin_token --cluster-tls-cert /etc/ssh_jump/cluster_cert.pem --cluster-tls-key /etc/ssh_jump/cluster_key.pem --host-key-path /var/lib/ssh_jump/host_key --default-target-user deploy --default-target-private-key /etc/ssh_jump/target_key --default-target-key-password-file /etc/ssh_jump/target_key.pass --target-known-hosts-file /etc/ssh_jump/target_known_hosts --recording required --session-path /var/log/ssh_jump/sessions --pid-file /run/ssh_jump/server.pid
 Restart=on-failure
-RestartSec=5s
-
-# Security hardening
 NoNewPrivileges=true
 PrivateTmp=true
-ProtectSystem=strict
-ProtectHome=true
-ReadWritePaths=/etc/ssh_jump /var/log/ssh_jump /var/lib/ssh_jump
-
-# Resource limits
 LimitNOFILE=65535
-LimitNPROC=4096
 
 [Install]
 WantedBy=multi-user.target
 ```
 
-> **注意：** 环境变量会在 `ExecStart` 启动时被解析为实际值并传入进程参数列表。虽然 systemd 单元文件本身不再包含明文 secret，但仍需确保 `/etc/ssh_jump/server.env` 权限为 `0600`，且仅 `root`/`sshjump` 用户可读取。若需要更高安全性，未来版本应让服务端直接从环境变量读取 token 而不再出现在命令行中。
-
-创建 Agent 服务模板 `/etc/systemd/system/ssh-jump-agent@.service`：
+目标机 `/etc/systemd/system/ssh-jump-agent@.service` 通过实例名选择节点。例如 `ssh-jump-agent@web-01.service` 使用 `/etc/ssh_jump/web-01.token`。
 
 ```ini
 [Unit]
-Description=SSH Jump Agent for %i
-After=network.target
+Description=SSH Jump Agent %i
+After=network-online.target
 
 [Service]
-Type=simple
-ExecStart=/opt/ssh_jump/ssh_jump_agent -s jump.example.com -p 8888 -i %i -t ${CLUSTER_TOKEN} -n %i --cluster-tls --cluster-tls-ca /etc/ssh_jump/cluster_cert.pem
+User=sshjump
+Group=sshjump
+ExecStart=/opt/ssh_jump/ssh_jump_agent -s jump.example.com -p 8888 -i %i -n %i --token-file /etc/ssh_jump/%i.token --cluster-tls --cluster-tls-ca /etc/ssh_jump/ca.pem --forward-task-threads 4 --bridge-idle-timeout-seconds 300
 Restart=on-failure
-RestartSec=10s
+RestartSec=5
+NoNewPrivileges=true
 
 [Install]
 WantedBy=multi-user.target
 ```
 
-启动服务：
-
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable ssh-jump-server
-sudo systemctl start ssh-jump-server
-
-# 查看状态
-sudo systemctl status ssh-jump-server
-sudo journalctl -u ssh-jump-server -f
-```
+在两端分别执行 `systemctl daemon-reload`，然后启用对应服务。使用 `journalctl -u ssh-jump-server` 检查服务端日志。回拨端口段默认 38000–38199，仅向受管节点开放。
 
 ### 6. 防火墙配置
 
@@ -230,7 +172,7 @@ sudo chown sshjump:sshjump /etc/ssh_jump/cluster_key.pem
 
 ```bash
 /opt/ssh_jump/ssh_jump_agent \
-  -s jump.example.com -p 8888 -i web-01 -t ${CLUSTER_TOKEN} -n web-01 \
+  -s jump.example.com -p 8888 -i web-01 --token-file /etc/ssh_jump/web-01.token -n web-01 \
   --cluster-tls --cluster-tls-ca /etc/ssh_jump/cluster_cert.pem
 ```
 
@@ -238,7 +180,7 @@ Server 启用 mTLS 时，Agent 需额外提供客户端证书/私钥：
 
 ```bash
 /opt/ssh_jump/ssh_jump_agent \
-  -s jump.example.com -p 8888 -i web-01 -t ${CLUSTER_TOKEN} -n web-01 \
+  -s jump.example.com -p 8888 -i web-01 --token-file /etc/ssh_jump/web-01.token -n web-01 \
   --cluster-tls --cluster-tls-ca /etc/ssh_jump/ca.pem \
   --cluster-tls-cert /etc/ssh_jump/agent_cert.pem \
   --cluster-tls-key /etc/ssh_jump/agent_key.pem
@@ -248,7 +190,7 @@ Server 启用 mTLS 时，Agent 需额外提供客户端证书/私钥：
 
 ```bash
 ssh_jump_cluster_admin_tool --list-nodes \
-  --admin-token ${ADMIN_TOKEN} \
+  --admin-token-file /etc/ssh_jump/admin_token \
   --server jump.example.com --port 8888 \
   --tls-ca /etc/ssh_jump/cluster_cert.pem
 ```
@@ -259,61 +201,11 @@ Server 启用 mTLS 时，管理工具需额外提供客户端证书/私钥（`--
 
 ## Agent 部署
 
-### 自动部署脚本
-
-创建部署脚本 `/opt/ssh_jump/deploy-agent.sh`：
-
-```bash
-#!/bin/bash
-set -e
-
-# 配置
-SERVER_ADDR="${1:-jump.example.com}"
-SERVER_PORT="${2:-8888}"
-AGENT_ID="${3:-$(hostname -s)}"
-TOKEN="${4}"
-
-if [ -z "$TOKEN" ]; then
-    echo "Usage: $0 <server_addr> <server_port> <agent_id> <token>"
-    exit 1
-fi
-
-# 安装
-mkdir -p /opt/ssh_jump
-cp ssh_jump_agent /opt/ssh_jump/
-chmod +x /opt/ssh_jump/ssh_jump_agent
-
-# 创建 systemd 服务
-cat > /etc/systemd/system/ssh-jump-agent.service << EOF
-[Unit]
-Description=SSH Jump Agent
-After=network.target
-
-[Service]
-Type=simple
-ExecStart=/opt/ssh_jump/ssh_jump_agent -s ${SERVER_ADDR} -p ${SERVER_PORT} -i ${AGENT_ID} -t ${TOKEN} -n $(hostname -f)
-Restart=on-failure
-RestartSec=10s
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-systemctl daemon-reload
-systemctl enable ssh-jump-agent
-systemctl start ssh-jump-agent
-
-echo "Agent deployed successfully!"
-```
-
-运行部署：
-
-```bash
-chmod +x deploy-agent.sh
-./deploy-agent.sh jump.example.com 8888 web-server-01 "your-token-here"
-```
+每台目标机安装 Agent、对应的凭据文件、CA 证书与上面的模板单元。通过 `systemctl enable --now ssh-jump-agent@web-01.service` 启动示例节点。使用管理工具 `--get-node web-01` 核对在线状态、主机名和目标地址。
 
 ## 高可用部署
+
+以下仅为网络拓扑示意。Agent 在线状态、审批与并发计数均在单实例内，普通轮询不能保证用户连接与目标 Agent 位于同一实例。多实例上线前要独立验证路由与状态同步。
 
 ### 负载均衡架构
 
@@ -375,22 +267,14 @@ backend agent_backend
 
 ## 监控与告警
 
-### Prometheus 指标
+### 会话指标与审计保留
 
-服务器支持 Prometheus 格式的监控指标（需添加 exporter）：
+每 30 秒的 `SSH metrics` 日志包含并发、队列、拒绝、过期、接入耗时、吞吐、线程数、文件描述符和 RSS。接入 Prometheus 需要自行配置日志采集。指标范围见[性能说明](performance.md)。
 
-```
-# 连接数
-ssh_jump_active_connections 42
-ssh_jump_total_connections 1234
+限制录制目录为服务账户可读。审计人员按需通过受控只读副本回放，记录访问。示例采用 30 天保留期，按组织要求调整。在 `/etc/tmpfiles.d/ssh-jump.conf` 中配置专用目录，检查 `systemd-tmpfiles-clean.timer` 已启用。该策略按文件时间清理目录内容，仅在确认保留期及归档方案后启用。
 
-# Agent 状态
-ssh_jump_online_agents 15
-ssh_jump_offline_agents 2
-
-# 认证统计
-ssh_jump_auth_success_total 1000
-ssh_jump_auth_fail_total 10
+```text
+d /var/log/ssh_jump/sessions 0700 sshjump sshjump 30d -
 ```
 
 ### 日志轮转
@@ -477,55 +361,17 @@ sudo cp /tmp/ssh_jump_build/build/ssh_jump_server /opt/ssh_jump/
 sudo cp /tmp/ssh_jump_build/build/ssh_jump_agent /opt/ssh_jump/
 sudo chmod +x /opt/ssh_jump/*
 
-# 4. 如需轮换 token/密码，编辑环境文件
-sudo chmod 600 /etc/ssh_jump/server.env
-sudoedit /etc/ssh_jump/server.env
-
-# 5. 重新加载并启动
+# 4. 核对持久化文件、节点独立凭据和用户权限
 sudo systemctl daemon-reload
 sudo systemctl start ssh-jump-server
-sudo systemctl status ssh-jump-server
+sudo journalctl -u ssh-jump-server -n 100
 ```
 
-> **建议：** 轮换 `CLUSTER_TOKEN` 后，所有 Agent 必须同步更新 token 并重启才能重新注册到集群。
+轮换单个节点凭据时，在服务端更新该 ID 的节点配置，在目标机更换对应凭据文件并重启该 Agent。升级验收与回滚前的检查见[迁移清单](quickstart.md)。
 
 ## 故障排查
 
-### 常见问题
-
-1. **无法绑定端口**
-   ```bash
-   # 检查端口占用
-   sudo ss -tlnp | grep -E '2222|8888'
-   
-   # 检查 SELinux
-   sudo setenforce 0  # 临时关闭测试
-   ```
-
-2. **Agent 无法连接**
-   ```bash
-   # 测试连通性
-   telnet jump-server 8888
-   
-   # 检查防火墙
-   sudo iptables -L -n | grep 8888
-   ```
-
-3. **认证失败**
-   ```bash
-   # 检查日志
-   sudo tail -f /var/log/ssh_jump/server.log
-   
-   # 验证当前启动参数中是否包含正确 --token
-   ps -ef | grep ssh_jump_server
-   ```
-
-### 调试模式
-
-```bash
-# 前台运行，详细日志
-sudo -u sshjump /opt/ssh_jump/ssh_jump_server -p 2222 -a 8888 --listen-address 0.0.0.0 --cluster-listen-address 0.0.0.0 --token <CLUSTER_TOKEN> --admin-token <ADMIN_TOKEN> --host-key-path /etc/ssh_jump/host_key --user admin:<GENERATE_STRONG_PASSWORD> -v
-
-# 使用 strace
-sudo strace -f -e trace=network /opt/ssh_jump/ssh_jump_server -v
-```
+- 绑定失败时检查 `ss -ltnp`、服务用户权限及系统日志。
+- 注册失败时核对节点 ID、独立凭据、证书 SAN、CA 和控制面端口。开启共享注册不会替换已配置节点的凭据。
+- 认证成功但资产为空时检查权限段、Agent 在线状态和显式拒绝列表。
+- 目标会话建立失败时逐项检查目标用户、私钥口令、known_hosts、回拨端口、审批及录制目录。需要调试时在前台使用同一组参数加 `-v`。

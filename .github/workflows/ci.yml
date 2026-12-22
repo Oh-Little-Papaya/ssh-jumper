@@ -5,7 +5,11 @@ on:
     branches:
       - main
       - master
+      - codex/ssh-jumper-hardening-*
   pull_request:
+
+env:
+  SSHJUMP_REQUIRE_E2E: "1"
 
 jobs:
   build-and-test:
@@ -25,6 +29,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            openssh-client openssh-server python3 \
             build-essential \
             ca-certificates \
             ccache \
@@ -33,12 +38,13 @@ jobs:
             libssl-dev \
             ninja-build \
             pkg-config
+          sudo install -d -m 0755 /run/sshd
 
       - name: Configure
         run: |
           # 注意: ubuntu-22.04 的 libssh-dev 为 0.9.x，不满足 >=0.10.0，
           # libssh 实际由 CMake 通过 FetchContent 从源码构建（不再传 USE_SYSTEM_LIBSSH=ON）。
-          cmake -S . -B build-ci -G Ninja \
+          cmake -S . -B build-ci -G Ninja -DBUILD_BENCHMARKS=ON \
             -DCMAKE_BUILD_TYPE=Debug \
             -DENABLE_FOLLY=OFF \
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
@@ -48,7 +54,9 @@ jobs:
         run: cmake --build build-ci
 
       - name: Test
-        run: ctest --test-dir build-ci --output-on-failure
+        run: |
+          ctest --test-dir build-ci --output-on-failure
+          build-ci/ssh_jump_perf_bench --tasks 10000 --rounds 3
 
       - name: Upload logs on failure
         if: failure()
@@ -78,6 +86,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            openssh-client openssh-server python3 \
             build-essential \
             ca-certificates \
             ccache \
@@ -101,7 +110,9 @@ jobs:
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 
       - name: Build with Folly
-        run: cmake --build build-folly
+        run: |
+          grep -q -- '-DSSHJUMP_USE_FOLLY' build-folly/compile_commands.json
+          cmake --build build-folly
 
       - name: Test with Folly
         run: ctest --test-dir build-folly --output-on-failure
@@ -134,6 +145,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            openssh-client openssh-server python3 \
             build-essential \
             ca-certificates \
             ccache \
@@ -171,6 +183,22 @@ jobs:
             build-asan/**/*.log
             build-asan/Testing/Temporary/LastTest.log
           if-no-files-found: ignore
+
+  build-tsan:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake libssl-dev ninja-build pkg-config openssh-client python3
+      - name: Race checks
+        env:
+          TSAN_OPTIONS: halt_on_error=1
+        run: |
+          cmake -S . -B build-tsan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DENABLE_FOLLY=OFF -DENABLE_TSAN=ON
+          cmake --build build-tsan --parallel 2
+          ctest --test-dir build-tsan -R '^(UnitTests|SSHSessions)$' --output-on-failure
 
   # 咨询性静态检查:存量代码尚未清零,暂不禁门(continue-on-error);
   # 待 clang-tidy/clang-format 告警清零后移除 continue-on-error 转为硬门禁。

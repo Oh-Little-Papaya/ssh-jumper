@@ -7,8 +7,8 @@
 
 namespace sshjump {
 
-ThreadPool::ThreadPool(size_t numThreads)
-    : numThreads_(numThreads)
+ThreadPool::ThreadPool(size_t numThreads, size_t capacity)
+    : numThreads_(numThreads), capacity_(capacity)
     , running_(false) {
 }
 
@@ -26,10 +26,12 @@ void ThreadPool::start() {
     LOG_INFO("Thread pool started with " + std::to_string(numThreads_) + " threads");
 }
 
-void ThreadPool::stop() {
+void ThreadPool::stop(bool drain) {
+    std::queue<std::function<void()>> dropped;
     {
         std::unique_lock<std::mutex> lock(mutex_);
         running_ = false;
+        if (!drain) tasks_.swap(dropped);
     }
     
     cv_.notify_all();
@@ -48,7 +50,7 @@ void ThreadPool::stop() {
 bool ThreadPool::submit(std::function<void()> task) {
     {
         std::unique_lock<std::mutex> lock(mutex_);
-        if (!running_) {
+        if (!running_ || tasks_.size() >= capacity_) {
             return false;
         }
         tasks_.push(std::move(task));

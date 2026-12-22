@@ -18,6 +18,7 @@
 #include "asset_manager.h"
 #include "node_registry.h"
 #include "ssh_connection.h"
+#include "config_manager.h"
 
 namespace sshjump {
 
@@ -80,8 +81,8 @@ public:
     // 获取连接数
     size_t size() const;
     
-    // 清理超时连接
-    void cleanupTimeoutConnections(int timeoutSeconds);
+
+
     
     // 关闭所有连接
     void closeAll();
@@ -134,6 +135,10 @@ public:
     
     // 运行事件循环
     void run();
+    void reportMetrics();
+    void observeReady(int64_t micros);
+    void addBytes(size_t n) { bytes_ += n; }
+    const SSHConfig& settings() const { return settings_; }
     
     // 获取事件循环
     std::shared_ptr<IEventLoop> getEventLoop() { return eventLoop_; }
@@ -185,6 +190,12 @@ private:
     
     // 线程池
     std::shared_ptr<ThreadPool> threadPool_;
+    IoReactor reactor_;
+    SSHConfig settings_;
+    std::atomic<uint64_t> bytes_{0}, rejected_{0};
+    std::mutex metricsLock_;
+    std::deque<int64_t> latencies_;
+    std::chrono::steady_clock::time_point lastReport_ = std::chrono::steady_clock::now();
     
     // 集群管理器
     std::shared_ptr<ClusterManager> clusterManager_;
