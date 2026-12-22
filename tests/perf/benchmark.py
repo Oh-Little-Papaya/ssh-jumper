@@ -101,6 +101,8 @@ def main():
     print(f"{args.mode} median tasks/s: {statistics.median(r['p50_tps'] for r in result['micro']):.0f}",
           flush=True)
     with fixture(build, args.driver.resolve(), levels[-1]) as lab:
+        # Fail early if the isolated target cannot authenticate or transfer.
+        lab.transfer(os.urandom(4096))
         previous = 0
         for level in levels:
             login = lab.batch(level, level - previous)

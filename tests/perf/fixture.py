@@ -46,7 +46,10 @@ def wait_port(proc, port):
 
 @contextmanager
 def fixture(build, driver, limit):
-    with tempfile.TemporaryDirectory(prefix="jump-perf-", dir="/tmp") as name, ExitStack() as stack:
+    # sshd checks the ancestry of AuthorizedKeysFile. Shared /tmp is writable
+    # by other users on hosted runners, even when its child directory is 0700.
+    account = pwd.getpwuid(os.getuid())
+    with tempfile.TemporaryDirectory(prefix=".jump-perf-", dir=account.pw_dir) as name, ExitStack() as stack:
         root = Path(name)
         ssh, ctl, target = free_ports()
         token = secrets.token_hex(32)
@@ -68,12 +71,13 @@ def fixture(build, driver, limit):
         (root / "nodes").write_text(f"[agent:perf]\ntoken = {token}\nip = 192.0.2.10\n"
                                     f"hostname = perf.local\nservice = ssh:ssh:{target}\n")
         shutil.copyfile(Path(__file__).with_name("target.py"), root / "target.py")
-        user = pwd.getpwuid(os.getuid()).pw_name
+        user = account.pw_name
         (root / "sshd.conf").write_text(f"""ListenAddress 127.0.0.1
 Port {target}
 HostKey {root}/target
 PidFile {root}/sshd.pid
 AuthorizedKeysFile {root}/identity.pub
+StrictModes yes
 AuthenticationMethods publickey
 PasswordAuthentication no
 UsePAM no

@@ -12,7 +12,7 @@
 
 ## Release 性能测试
 
-`bash tests/perf/run.sh compare` 在同一 Linux 主机串行对比两种执行器和父版本。需要至少两层 Git 历史、CMake、Ninja、ccache、Folly、Python 3.10+、OpenSSH 和 10,256 个文件描述符的硬限制。每档验证 100、1,000、10,000 个活跃菜单，记录登录耗时和资源。64 MiB 文件经 Agent 回拨到隔离 sshd，双向校验。结果在 `perf-results/`。
+`bash tests/perf/run.sh compare` 在同一 Linux 主机串行对比两种执行器和父版本。需要至少两层 Git 历史、CMake、Ninja、ccache、Folly、Python 3.10+、OpenSSH 和 10,256 个文件描述符的硬限制。每档验证 100、1,000、10,000 个活跃菜单，记录登录耗时和资源。运行器主目录应可写且符合 sshd 严格权限校验。先做 4 KiB 预检，再对 64 MiB 文件做 Agent 回拨双向校验。结果在 `perf-results/`。
 
 每周的 `soak.yml` 默认串行跑 6 段各 4 小时，每段重新启动。专用隔离运行器可从 main 手动选择连续模式，等同 `bash tests/perf/run.sh soak 86400`，详见 `docs/performance.md`。
 
