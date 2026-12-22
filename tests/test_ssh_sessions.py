@@ -138,6 +138,13 @@ def check(root, server, admin):
             excess = connect()
             assert excess.wait(timeout=3) != 0
             active, idle = sessions[:2]
+            # The server must not tear down TCP while OpenSSH sends its
+            # disconnect. Keep stdin open until the remote menu has exited.
+            for client in sessions[2:]:
+                send(client, "q")
+            for client in sessions[2:]:
+                expect(client, "已退出")
+                assert client.wait(timeout=4) == 0, client.stdout.read()
             for _ in range(10):
                 send(active, "r")
                 expect(active, "正在刷新", 2)

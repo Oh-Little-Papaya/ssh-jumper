@@ -26,7 +26,7 @@ private:
     struct Dial;
     struct Target;
     using Clock = Interest::Clock;
-    enum class State { Initial, Password, Confirm, Menu, Choose, Help, Dialing, Forward, Exit };
+    enum class State { Initial, Password, Confirm, Menu, Choose, Help, Dialing, Forward, Exit, Closing };
     void menu();
     void processLine(std::string value);
     void select(const std::string& input, bool direct);
@@ -61,7 +61,7 @@ private:
     State state_ = State::Initial;
     bool recordInput_ = false, recordingRequired_ = false, connectedOnce_ = false;
     bool leased_ = false, attach_ = false, userEof_ = false;
-    Clock::time_point setupDeadline_, blockedSince_{};
+    Clock::time_point setupDeadline_, blockedSince_{}, closeDeadline_{};
     int currentPage_ = 0;
     std::vector<RecentAsset> recentAssets_;
     mutable std::mutex mutex_;

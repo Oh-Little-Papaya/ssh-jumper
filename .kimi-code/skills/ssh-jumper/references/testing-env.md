@@ -27,4 +27,4 @@ CI 使用独立的临时运行器，自动生成、掩码并传入 Compose 所�
 
 ## SSH 回归
 
-`ctest --test-dir build -R SSHSessions --output-on-failure` 验证 12 个真实菜单、重启、审批接口、空闲回收和 PTY 变化。功能环境显式传入临时权限及录制目录。`SSHJUMP_REQUIRE_E2E=1` 使缺少依赖时失败。目标 sshd 可管理 PTY 时可附加 `SSHJUMP_TEST_PTY=1`。运行说明见 `docs/performance.md`。
+`ctest --test-dir build -R SSHSessions --output-on-failure` 验证 12 个真实菜单、并发退出码、重启、审批接口、空闲回收和 PTY 变化。功能环境显式传入临时权限及录制目录。`SSHJUMP_REQUIRE_E2E=1` 使缺少依赖时失败。目标 sshd 可管理 PTY 时可附加 `SSHJUMP_TEST_PTY=1`。运行说明见 `docs/performance.md`。

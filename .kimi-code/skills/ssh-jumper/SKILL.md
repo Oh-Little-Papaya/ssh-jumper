@@ -41,7 +41,7 @@ ctest --test-dir build --output-on-failure   # 单元 + 功能 + SSH 会话测�
 
 - 服务端单 epoll 事件循环承载控制面全部 IO,回调内禁止阻塞(TLS 握手为非阻塞状态机)
 - 控制面 epoll 和 SSH 接入独立。Server 与 Agent 各有有界拨号池和 IoReactor，已连接的会话由固定 I/O 线程推进。
-- 用户通过认证及授权后进入目标 SSH 状态机。服务端拨号池等待回拨，Agent 中继两端的 TCP 数据。
+- 用户通过认证及授权后进入目标 SSH 状态机。退出时关闭通道后异步等待客户端断开，最长 1 秒。服务端拨号池等待回拨，Agent 中继两端的 TCP 数据。
 - 并发约定:连接级 mutex 串行化 TLS 读写;close 在 manager 锁外;改 epoll 订阅前校验 fd 归属
 
 ## 测试环境(详见 references/testing-env.md)

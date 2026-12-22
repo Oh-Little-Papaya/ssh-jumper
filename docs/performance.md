@@ -30,7 +30,7 @@ ctest --test-dir build --output-on-failure
 
 ## 测试环境
 
-- CTest 的 `SSHSessions` 需要 Python 3、OpenSSH 客户端和可用的 `/dev/ptmx`。它验证一轮 12 个真实菜单连接、容量拒绝、活动和空闲、重启、强制改密、带未完成握手的退出，以及经 Agent 转发到第二个 SSH 会话的初始 PTY 和窗口变化。
+- CTest 的 `SSHSessions` 需要 Python 3、OpenSSH 客户端和可用的 `/dev/ptmx`。它验证一轮 12 个真实菜单连接、容量拒绝、并发正常退出时的客户端返回码、活动和空闲、重启、强制改密、带未完成握手的退出，以及经 Agent 转发到第二个 SSH 会话的初始 PTY 和窗口变化。
 - `FunctionalTests` 使用临时证书、节点独立凭据和临时 OpenSSH 服务。设置 `SSHJUMP_REQUIRE_E2E=1` 可将缺少 sshd 等依赖视为失败。默认无 PTY 用例验证加密私钥、输出续期和录制。允许目标 sshd 分配终端及维护登录记录的环境还可设置 `SSHJUMP_TEST_PTY=1`。
 - 分别建立 `-DENABLE_ASAN=ON` 和 `-DENABLE_TSAN=ON` 构建目录，二者不可同时启用。运行同一套 CTest。检查 Folly 编译宏时应在 `compile_commands.json` 中确认 `-DSSHJUMP_USE_FOLLY`。
 

@@ -622,6 +622,17 @@ bool InteractiveSession::relay(Interest& io, bool& wantRead) {
 
 bool InteractiveSession::advance(Interest& io, bool& wantRead) {
     const auto channel = user_.channel();
+    if (state_ == State::Closing) {
+        // Closing the transport alongside CHANNEL_CLOSE races OpenSSH's final
+        // disconnect. Let the peer finish, without blocking this reactor shard.
+        if (Clock::now() >= closeDeadline_) return false;
+        io.deadline = std::min(io.deadline, closeDeadline_);
+        auto session = ssh_channel_get_session(channel);
+        // libssh also sends EOF and may need another writable notification.
+        if (ssh_channel_close(channel) == SSH_ERROR) return false;
+        if (ssh_execute_message_callbacks(session) != SSH_OK) return false;
+        return ssh_is_connected(session) && ssh_blocking_flush(session, 0) != SSH_ERROR;
+    }
     if (!ssh_channel_is_open(channel)) return false;
     if (state_ == State::Initial) {
         const auto account = ConfigManager::getInstance().getUser(username_);
@@ -698,9 +709,14 @@ bool InteractiveSession::advance(Interest& io, bool& wantRead) {
     if (!flush()) return false;
     if (!output_.empty()) io.after(20ms);
     if (state_ == State::Exit && output_.empty()) {
-        ssh_channel_request_send_exit_status(channel, directTarget_.empty() || connectedOnce_ ? 0 : 1);
-        ssh_channel_send_eof(channel);
-        return false;
+        const int status = directTarget_.empty() || connectedOnce_ ? 0 : 1;
+        const int rc = ssh_channel_request_send_exit_status(channel, status);
+        if (rc == SSH_ERROR) return false;
+        if (rc == SSH_OK) {
+            state_ = State::Closing;
+            closeDeadline_ = Clock::now() + 1s;
+        }
+        io.after(rc == SSH_AGAIN ? 20ms : 0ms);
     }
     return true;
 }
