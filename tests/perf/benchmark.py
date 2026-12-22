@@ -6,23 +6,28 @@ import os
 from pathlib import Path
 import resource
 import statistics
-import subprocess as sp
 import time
 
 from fixture import fixture, now
+from micro import REPEATS, sample
 
 
-def micro(build, mode):
-    samples = []
-    for _ in range(3):
-        output = sp.check_output([build / "ssh_jump_perf_bench", "--tasks", "50000",
-                                  "--work", "200", "--rounds", "5"], text=True, timeout=180)
-        values = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
-        if values["MODE"] != mode:
-            raise RuntimeError(f"Expected {mode}, got {values['MODE']}")
-        samples.append({key.lower(): float(values[key]) for key in
-                        ("P50_TPS", "RELAY_RTT_US_P50", "RELAY_RTT_US_P95", "RELAY_RTT_US_P99")})
-    return samples
+def refresh_window(lab, level):
+    # /proc CPU ticks are often 10 ms apart. Time many refresh passes as a
+    # single window, including the intervals between individual requests.
+    before = lab.stats()
+    start = now()
+    probes = []
+    while len(probes) < 3 or now() - start < 1:
+        probes.append(lab.batch(level, level))
+    elapsed = now() - start
+    last = lab.stats()
+    for name in ("server", "agent"):
+        key = name + "_cpu_s"
+        last[name + "_cpu_pct"] = 100 * (last.pop(key) - before[key]) / elapsed
+    return dict(last, samples=level, passes=len(probes), seconds=elapsed,
+                ops_s=level * len(probes) / elapsed,
+                pass_p95_ms=[p["p95_ms"] for p in probes])
 
 
 def check_growth(before, after):
@@ -80,6 +85,7 @@ def main():
     parser.add_argument("--file-mib", type=positive, default=64)
     parser.add_argument("--seconds", type=positive, default=30)
     parser.add_argument("--soak-only", action="store_true")
+    parser.add_argument("--micro-json", type=Path)
     args = parser.parse_args()
     levels = args.levels
     if sorted(set(levels)) != levels or levels[-1] > 10000 or args.file_mib > 1024:
@@ -96,8 +102,12 @@ def main():
     config = build / "CMakeCache.txt"
     if config.exists() and "CMAKE_BUILD_TYPE:STRING=Release\n" not in config.read_text():
         parser.error("benchmark requires a Release build")
+    if args.micro_json:
+        samples = json.loads(args.micro_json.read_text())
+    else:
+        samples = [sample(build, args.mode) for _ in range(1 if args.soak_only else REPEATS)]
     result = {"mode": args.mode, "levels": levels, "file_mib": args.file_mib,
-              "micro": micro(build, args.mode), "load": {}, "files": []}
+              "micro": samples, "load": {}, "files": []}
     print(f"{args.mode} median tasks/s: {statistics.median(r['p50_tps'] for r in result['micro']):.0f}",
           flush=True)
     with fixture(build, args.driver.resolve(), levels[-1]) as lab:
@@ -106,13 +116,10 @@ def main():
         previous = 0
         for level in levels:
             login = lab.batch(level, level - previous)
-            probes = [lab.batch(level, level) for _ in range(3)]
-            refresh = sorted(probes, key=lambda r: r["ops_s"])[1]
+            refresh = refresh_window(lab, level)
             if refresh["server_fds"] < level or not math.isfinite(login["p95_ms"]):
                 raise RuntimeError("Invalid session measurements")
-            result["load"][str(level)] = {
-                "login": login, "refresh": refresh, "probes": probes
-            }
+            result["load"][str(level)] = {"login": login, "refresh": refresh}
             print(f"{args.mode} {level} sessions: login p95 {login['p95_ms']:.2f} ms, "
                   f"refresh {refresh['ops_s']:.0f}/s, RSS {refresh['server_rss_mib']:.1f} MiB",
                   flush=True)

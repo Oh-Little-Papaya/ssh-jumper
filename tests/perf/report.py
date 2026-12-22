@@ -6,6 +6,8 @@ from pathlib import Path
 from statistics import median
 import sys
 
+from micro import REPEATS
+
 
 def metrics(data):
     """Map label to (measurement, allowed fractional change). Negative = higher is better."""
@@ -16,14 +18,14 @@ def metrics(data):
             raise ValueError(f"Invalid measurement for {key}: {value}")
         values[key] = (value, limit)
 
-    def middle(rows, key):
-        if len(rows) != 3:
-            raise ValueError(f"Expected three samples for {key}")
+    def middle(rows, key, count=3):
+        if len(rows) != count or any(not math.isfinite(r[key]) or r[key] <= 0 for r in rows):
+            raise ValueError(f"Expected {count} valid samples for {key}")
         return median(r[key] for r in rows)
 
-    add("任务吞吐量 (tasks/s)", middle(data["micro"], "p50_tps"), -0.35)
+    add("任务吞吐量 (tasks/s)", middle(data["micro"], "p50_tps", REPEATS), -0.35)
     for p in (50, 95, 99):
-        add(f"本机中继 RTT P{p} (µs)", middle(data["micro"], f"relay_rtt_us_p{p}"),
+        add(f"本机中继 RTT P{p} (µs)", middle(data["micro"], f"relay_rtt_us_p{p}", REPEATS),
             0.60 if p == 95 else None)
     for name, label in (("upload", "上传"), ("download", "下载")):
         add(f"{label} (MiB/s)", middle(data["files"], name + "_mib_s"), -0.35)
@@ -32,7 +34,7 @@ def metrics(data):
         stage = data["load"][str(n)]
         login, refresh = stage["login"], stage["refresh"]
         big = n == data["levels"][-1]
-        if refresh["samples"] != n:
+        if refresh["samples"] != n or refresh["seconds"] < 1 or refresh["passes"] < 3:
             raise ValueError(f"Missing live sessions at {n}")
         add(f"{n} 新增登录/s", login["ops_s"], -0.35 if big else None)
         for p in (50, 95, 99):

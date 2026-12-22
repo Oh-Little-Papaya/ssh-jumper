@@ -63,10 +63,11 @@ done
 
 failed=0
 if [[ "$action" == compare ]]; then
+    python3 tests/perf/micro.py "$work"
     # Alternate the order of the two revisions. No concurrent measurements.
     for variant in parent-std current-std current-folly parent-folly; do
         echo "Measuring $variant"
-        measure "$variant" || failed=1
+        measure "$variant" --micro-json "$work/$variant.json" || failed=1
     done
     if [[ "$failed" == 0 ]]; then
         python3 tests/perf/report.py "$out" || failed=1
