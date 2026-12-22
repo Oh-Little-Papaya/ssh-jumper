@@ -6,7 +6,7 @@
 
 - Debug、Release + Folly、ASan（含泄漏检查）、TSan 各执行完整 CTest。任一组失败不会取消其他组。缺少核心测试、测试被跳过或测试失败都会使 CI 失败。
 - 每个版本和构建都有独立的 JUnit 报告及日志，在运行页面的 Artifacts 中保留 7 天。Debug 和 Folly 另跑转发基准，不以机器速度设阈值。
-- Docker 在单独的临时运行器上运行 `docker/test.sh`，每次生成临时凭据，验证四个 Agent、权限、回拨、会话、节点管理和客户端交互。无需配置仓库密钥。
+- Docker 在单独的临时运行器上运行 `docker/test.sh`，每次生成临时凭据，验证四个 Agent、权限、回拨、会话、节点管理和客户端交互。无需配置仓库密钥。容器入口通过 `stdbuf -oL` 按行输出服务端日志，测试会检查每个 Agent 的注册事件和目标节点的新回拨事件。
 - clang-format 和 clang-tidy 只报告问题，不阻断 CI。手动 NAT 环境验证和大规模性能对比可按需另行执行。
 
 ## 测量范围

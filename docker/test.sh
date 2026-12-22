@@ -179,7 +179,7 @@ test_agent_registration() {
     local logs
     logs="$($COMPOSE logs jump-server 2>&1 || true)"
     for agent in web-server-01 api-server-01 db-server-01 cache-server-01; do
-        if grep -q "$agent" <<< "$logs"; then
+        if grep -Fq "Agent registered: $agent (" <<< "$logs"; then
             log_pass "Agent 已注册: $agent"
         else
             log_fail "Agent 注册缺失: $agent"
@@ -264,7 +264,7 @@ test_nat_reverse_tunnel() {
     log_info "测试 NAT 回拨通道..."
 
     local before_count after_count nat_flow
-    before_count="$($COMPOSE logs jump-server 2>&1 | grep -c 'Reverse tunnel established for agent' || true)"
+    before_count="$($COMPOSE logs jump-server 2>&1 | grep -Fc 'Reverse tunnel established for agent web-server-01,' || true)"
 
     nat_flow="$(run_client "set -o pipefail; timeout 35 bash -lc \"(sleep 2; echo exit) | sshpass -p '$JUMP_PASS' ssh -tt -o ConnectTimeout=8 -o ConnectionAttempts=1 -o StrictHostKeyChecking=no -p 2222 $JUMP_USER@jump-server web-server-01\" 2>/dev/null || true")"
 
@@ -274,7 +274,7 @@ test_nat_reverse_tunnel() {
     fi
 
     sleep 2
-    after_count="$($COMPOSE logs jump-server 2>&1 | grep -c 'Reverse tunnel established for agent' || true)"
+    after_count="$($COMPOSE logs jump-server 2>&1 | grep -Fc 'Reverse tunnel established for agent web-server-01,' || true)"
 
     if [ "$after_count" -gt "$before_count" ]; then
         log_pass "检测到新的 Reverse tunnel established 日志，NAT 回拨通道有效"

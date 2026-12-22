@@ -12,7 +12,7 @@
 
 ## Docker 环境
 
-CI 使用独立的临时运行器，自动生成、掩码并传入 Compose 所需凭据，不读取生产密钥。四个 Agent 复用一个镜像。客户端搜索测试需输入序号确认候选，回车取消选择。
+CI 使用独立的临时运行器，自动生成、掩码并传入 Compose 所需凭据，不读取生产密钥。四个 Agent 复用一个镜像。服务端以 `stdbuf -oL` 启动，确保测试能在运行中读到注册和回拨日志。客户端搜索测试需输入序号确认候选，回车取消选择。
 
 - `docker-compose.yml` 一键拉起 server + 多 agent + 客户端容器;先 `cp .env.example .env` 并替换为强随机值
 - `docker/test.sh` 自动化测试;`docker/manual-test.sh` 手工;`docker/perf-compare.sh` Folly ON/OFF 基准(参数 `TASKS`/`WORK`/`ROUNDS`,`KEEP_ARTIFACTS=1` 保留现场)

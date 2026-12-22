@@ -108,4 +108,6 @@ if [ -n "$DEFAULT_TARGET_KEY_PASSWORD" ]; then
     SERVER_CMD+=(--default-target-key-password "$DEFAULT_TARGET_KEY_PASSWORD")
 fi
 
-exec "${SERVER_CMD[@]}"
+# Compose reads stdout through a pipe. Flush each line so a running
+# server exposes startup, registration and tunnel events immediately.
+exec stdbuf -oL "${SERVER_CMD[@]}"
