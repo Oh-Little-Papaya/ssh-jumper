@@ -2,237 +2,36 @@ name: CI
 
 on:
   push:
-    branches:
-      - main
-      - master
-      - codex/ssh-jumper-hardening-*
   pull_request:
+  workflow_dispatch:
 
-env:
-  SSHJUMP_REQUIRE_E2E: "1"
+permissions:
+  contents: read
 
 jobs:
-  build-and-test:
+  revisions:
+    if: github.event.deleted != true
     runs-on: ubuntu-22.04
-
+    outputs:
+      commits: ${{ steps.list.outputs.commits }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: ccache
-        uses: hendrikmuhs/ccache-action@v1.2
-        with:
-          key: ${{ github.job }}-${{ runner.os }}
-          max-size: 500M
-
-      - name: Install dependencies
+      - name: Collect every pushed commit, or the PR/manual revision
+        id: list
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            openssh-client openssh-server python3 \
-            build-essential \
-            ca-certificates \
-            ccache \
-            cmake \
-            libssh-dev \
-            libssl-dev \
-            ninja-build \
-            pkg-config
-          sudo install -d -m 0755 /run/sshd
+          commits=$(jq -ce --arg head "$GITHUB_SHA" '
+            [.commits[]?.id, $head] | unique |
+            if length > 256 then error("Push exceeds the 256-revision matrix limit")
+            else . end
+          ' "$GITHUB_EVENT_PATH")
+          echo "commits=$commits" >> "$GITHUB_OUTPUT"
 
-      - name: Configure
-        run: |
-          # 注意: ubuntu-22.04 的 libssh-dev 为 0.9.x，不满足 >=0.10.0，
-          # libssh 实际由 CMake 通过 FetchContent 从源码构建（不再传 USE_SYSTEM_LIBSSH=ON）。
-          cmake -S . -B build-ci -G Ninja -DBUILD_BENCHMARKS=ON \
-            -DCMAKE_BUILD_TYPE=Debug \
-            -DENABLE_FOLLY=OFF \
-            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-
-      - name: Build
-        run: cmake --build build-ci
-
-      - name: Test
-        run: |
-          ctest --test-dir build-ci --output-on-failure
-          build-ci/ssh_jump_perf_bench --tasks 10000 --rounds 3
-
-      - name: Upload logs on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-and-test-logs
-          path: |
-            build-ci/CMakeFiles/*.log
-            build-ci/**/*.log
-            build-ci/Testing/Temporary/LastTest.log
-          if-no-files-found: ignore
-
-  build-folly:
-    runs-on: ubuntu-22.04
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: ccache
-        uses: hendrikmuhs/ccache-action@v1.2
-        with:
-          key: ${{ github.job }}-${{ runner.os }}
-          max-size: 1G
-
-      - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            openssh-client openssh-server python3 \
-            build-essential \
-            ca-certificates \
-            ccache \
-            cmake \
-            libssh-dev \
-            libssl-dev \
-            ninja-build \
-            pkg-config
-
-      - name: Install Folly
-        run: sudo ./scripts/install_folly.sh
-
-      - name: Configure with Folly
-        run: |
-          # 注意: ubuntu-22.04 的 libssh-dev 为 0.9.x，不满足 >=0.10.0，
-          # libssh 实际由 CMake 通过 FetchContent 从源码构建（不再传 USE_SYSTEM_LIBSSH=ON）。
-          cmake -S . -B build-folly -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DENABLE_FOLLY=ON \
-            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-
-      - name: Build with Folly
-        run: |
-          grep -q -- '-DSSHJUMP_USE_FOLLY' build-folly/compile_commands.json
-          cmake --build build-folly
-
-      - name: Test with Folly
-        run: ctest --test-dir build-folly --output-on-failure
-
-      - name: Upload logs on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-folly-logs
-          path: |
-            build-folly/CMakeFiles/*.log
-            build-folly/**/*.log
-            build-folly/Testing/Temporary/LastTest.log
-          if-no-files-found: ignore
-
-  build-asan:
-    runs-on: ubuntu-22.04
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: ccache
-        uses: hendrikmuhs/ccache-action@v1.2
-        with:
-          key: ${{ github.job }}-${{ runner.os }}
-          max-size: 500M
-
-      - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            openssh-client openssh-server python3 \
-            build-essential \
-            ca-certificates \
-            ccache \
-            cmake \
-            libssh-dev \
-            libssl-dev \
-            ninja-build \
-            pkg-config
-
-      - name: Configure with ASan
-        run: |
-          # 注意: ubuntu-22.04 的 libssh-dev 为 0.9.x，不满足 >=0.10.0，
-          # libssh 实际由 CMake 通过 FetchContent 从源码构建（不再传 USE_SYSTEM_LIBSSH=ON）。
-          cmake -S . -B build-asan -G Ninja \
-            -DCMAKE_BUILD_TYPE=Debug \
-            -DENABLE_ASAN=ON \
-            -DENABLE_FOLLY=OFF \
-            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-
-      - name: Build with ASan
-        run: cmake --build build-asan
-
-      - name: Test with ASan
-        # 不关闭 detect_leaks:泄漏即视为失败(LSan 默认开启,作为硬门禁)
-        run: ASAN_OPTIONS=abort_on_error=1 ctest --test-dir build-asan --output-on-failure
-
-      - name: Upload logs on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-asan-logs
-          path: |
-            build-asan/CMakeFiles/*.log
-            build-asan/**/*.log
-            build-asan/Testing/Temporary/LastTest.log
-          if-no-files-found: ignore
-
-  build-tsan:
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential cmake libssl-dev ninja-build pkg-config openssh-client python3
-      - name: Race checks
-        env:
-          TSAN_OPTIONS: halt_on_error=1
-        run: |
-          cmake -S . -B build-tsan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DENABLE_FOLLY=OFF -DENABLE_TSAN=ON
-          cmake --build build-tsan --parallel 2
-          ctest --test-dir build-tsan -R '^(UnitTests|SSHSessions)$' --output-on-failure
-
-  # 咨询性静态检查:存量代码尚未清零,暂不禁门(continue-on-error);
-  # 待 clang-tidy/clang-format 告警清零后移除 continue-on-error 转为硬门禁。
-  lint:
-    runs-on: ubuntu-22.04
-    continue-on-error: true
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            ca-certificates \
-            clang-format \
-            clang-tidy \
-            cmake \
-            libssl-dev \
-            ninja-build \
-            pkg-config
-
-      - name: clang-format check
-        run: |
-          clang-format --dry-run --Werror \
-            src/*.cpp include/*.h tests/*.cpp tests/*.h func_tests/*.cpp func_tests/*.h
-
-      - name: Configure (compile_commands.json)
-        run: |
-          # libssh 走 FetchContent(ubuntu-22.04 系统包版本过低),clang-tidy 需要编译数据库
-          cmake -S . -B build-lint -G Ninja \
-            -DENABLE_FOLLY=OFF \
-            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
-
-      - name: clang-tidy check
-        run: clang-tidy -p build-lint src/*.cpp
+  tests:
+    needs: revisions
+    strategy:
+      fail-fast: false
+      matrix:
+        revision: ${{ fromJSON(needs.revisions.outputs.commits) }}
+    name: ${{ matrix.revision }}
+    uses: ./.github/workflows/test-commit.yml
+    with:
+      revision: ${{ matrix.revision }}

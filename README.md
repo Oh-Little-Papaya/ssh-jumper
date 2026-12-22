@@ -1,5 +1,7 @@
 # SSH Jump Server
 
+[![CI](https://github.com/Oh-Little-Papaya/ssh-jumper/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Oh-Little-Papaya/ssh-jumper/actions/workflows/ci.yml)
+
 ## 功能介绍
 
 SSH Jump Server 是一个轻量级跳板机系统，包含服务端（`ssh_jump_server`）与 Agent（`ssh_jump_agent`），用于统一接入和管理内网主机。

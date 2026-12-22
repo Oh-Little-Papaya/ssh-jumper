@@ -88,7 +88,8 @@ RUN if [ -f /usr/lib/x86_64-linux-gnu/libgflags.so ] && [ ! -e /usr/lib/x86_64-l
       grep -Eq "Folly found via CMake package|Folly found via pkg-config" /tmp/cmake.log && \
       ! grep -q "ENABLE_FOLLY=ON but Folly not found" /tmp/cmake.log; \
     fi && \
-    cmake --build . -j"$(nproc)"
+    cmake --build . -j"$(nproc)" && \
+    if [ -e lib/libssh.so.4 ]; then cp -a lib/libssh.so* /usr/local/lib/; fi
 
 # ============================================
 # 运行时基础镜像（包含 Folly 运行依赖）
@@ -124,7 +125,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     fi \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=folly-builder /usr/local/ /usr/local/
+# Include the exact libssh built by FetchContent alongside Folly.
+COPY --from=builder /usr/local/ /usr/local/
 RUN ldconfig
 
 # ============================================
@@ -166,6 +168,7 @@ FROM runtime-base AS agent
 # 安装 SSH 服务（用于模拟目标服务器）
 RUN apt-get update && apt-get install -y --no-install-recommends \
     openssh-server \
+    procps \
     iputils-ping \
     net-tools \
     && rm -rf /var/lib/apt/lists/*

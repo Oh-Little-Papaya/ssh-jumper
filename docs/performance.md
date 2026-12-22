@@ -1,5 +1,14 @@
 # 性能与回归测试
 
+## 持续集成
+
+[GitHub Actions](https://github.com/Oh-Little-Papaya/ssh-jumper/actions/workflows/ci.yml) 在推送到任意分支或标签时启动。一次推送中，CI 为事件中的每个提交和分支最新版本去重后分别运行测试。单次超过 256 个版本时任务会明确报错，请分批推送。PR 测试合并结果，也可在 Actions 页面手动选择分支运行。
+
+- Debug、Release + Folly、ASan（含泄漏检查）、TSan 各执行完整 CTest。任一组失败不会取消其他组。缺少核心测试、测试被跳过或测试失败都会使 CI 失败。
+- 每个版本和构建都有独立的 JUnit 报告及日志，在运行页面的 Artifacts 中保留 7 天。Debug 和 Folly 另跑转发基准，不以机器速度设阈值。
+- Docker 在单独的临时运行器上运行 `docker/test.sh`，每次生成临时凭据，验证四个 Agent、权限、回拨、会话、节点管理和客户端交互。无需配置仓库密钥。
+- clang-format 和 clang-tidy 只报告问题，不阻断 CI。手动 NAT 环境验证和大规模性能对比可按需另行执行。
+
 ## 测量范围
 
 `ssh_jump_perf_bench` 使用和 Agent 相同的 `ForwardExecutor`。标准库构建使用固定线程池，Folly 构建使用 `CPUThreadPoolExecutor`。调度测试在队列满时等待可用名额，输出每轮耗时与任务吞吐。`RELAY_RTT_US_P50/P95/P99` 来自生产中继上的两对本机 socketpair，预热 10 次再测 1000 次单字节往返。该数字不包含网络、目标 SSH 握手和终端渲染。

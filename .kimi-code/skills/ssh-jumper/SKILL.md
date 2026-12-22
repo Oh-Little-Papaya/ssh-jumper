@@ -15,7 +15,7 @@ C++17 SSH 跳板机:服务端 `ssh_jump_server` + Agent `ssh_jump_agent` + 管�
 cmake -B build -DENABLE_FOLLY=OFF -DBUILD_TESTING=ON \
       -DCMAKE_PREFIX_PATH=/tmp/nlohmann-json-local/usr
 cmake --build build -j$(nproc)
-ctest --test-dir build --output-on-failure   # 单元 + 功能测试
+ctest --test-dir build --output-on-failure   # 单元 + 功能 + SSH 会话测试
 ```
 
 - 依赖:libssh>=0.10(系统包优先,否则 FetchContent 0.11.4 + BN_CTX 泄漏补丁)、OpenSSL 优先 3.0(1.1.1 回退有 EOL 告警)、nlohmann/json、Folly 可选(默认 AUTO)
@@ -45,6 +45,8 @@ ctest --test-dir build --output-on-failure   # 单元 + 功能测试
 - 并发约定:连接级 mutex 串行化 TLS 读写;close 在 manager 锁外;改 epoll 订阅前校验 fd 归属
 
 ## 测试环境(详见 references/testing-env.md)
+
+GitHub Actions 对推送中的各提交、PR 合并结果和手动指定版本运行全套 CTest 和 Docker E2E。具体触发条件与报告见 `docs/performance.md`。
 
 - `ctest --test-dir build --output-on-failure` 覆盖单元、进程级功能与 Python SSHSessions 测试。ASan、TSan 使用独立构建目录。
 - Docker 完整环境:`docker-compose.yml` + `docker/test.sh`(自动化)、`docker/perf-compare.sh`(Folly ON/OFF 基准)

@@ -1,0 +1,176 @@
+name: Test one commit
+
+on:
+  workflow_call:
+    inputs:
+      revision:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  ctest:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: build-and-test
+            type: Debug
+            options: -DENABLE_FOLLY=OFF -DBUILD_BENCHMARKS=ON
+          - name: build-folly
+            type: Release
+            options: -DENABLE_FOLLY=ON -DBUILD_BENCHMARKS=ON
+          - name: build-asan
+            type: Debug
+            options: -DENABLE_FOLLY=OFF -DENABLE_ASAN=ON
+          - name: build-tsan
+            type: Debug
+            options: -DENABLE_FOLLY=OFF -DENABLE_TSAN=ON
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.revision }}
+          persist-credentials: false
+
+      - uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2
+        with:
+          key: jammy-${{ matrix.name }}
+          max-size: 500M
+
+      - name: Install build and SSH test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential ca-certificates ccache cmake libssh-dev libssl-dev \
+            ninja-build openssh-client openssh-server openssl pkg-config python3
+          sudo install -d -m 0755 /run/sshd
+
+      - name: Cache the Folly installation
+        if: matrix.name == 'build-folly'
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/folly
+          key: folly-jammy-${{ runner.arch }}-${{ hashFiles('scripts/install_folly.sh') }}
+
+      - name: Install Folly and its system dependencies
+        if: matrix.name == 'build-folly'
+        run: |
+          sudo ./scripts/install_folly.sh --prefix "$RUNNER_TEMP/folly" --ensure-deps
+          echo "CMAKE_PREFIX_PATH=$RUNNER_TEMP/folly" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$RUNNER_TEMP/folly/lib:$RUNNER_TEMP/folly/lib64" >> "$GITHUB_ENV"
+
+      - name: Configure and build
+        id: build
+        run: |
+          cmake -S . -B build-ci -G Ninja -DBUILD_TESTING=ON \
+            -DCMAKE_BUILD_TYPE=${{ matrix.type }} ${{ matrix.options }} \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          if [[ '${{ matrix.name }}' == build-folly ]]; then
+            grep -q -- '-DSSHJUMP_USE_FOLLY' build-ci/compile_commands.json
+          fi
+          cmake --build build-ci --parallel 2
+
+      - name: Run all registered tests
+        env:
+          SSHJUMP_REQUIRE_E2E: "1"
+          ASAN_OPTIONS: abort_on_error=1:detect_leaks=1
+          TSAN_OPTIONS: halt_on_error=1
+        run: |
+          ctest --test-dir build-ci --output-on-failure --no-tests=error \
+            --output-junit "$GITHUB_WORKSPACE/ctest.xml"
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          cases = ET.parse('ctest.xml').findall('.//testcase')
+          missing = {'UnitTests', 'SSHSessions', 'FunctionalTests'} - {t.get('name') for t in cases}
+          skipped = [t.get('name') for t in cases if t.find('skipped') is not None or t.get('status') == 'notrun']
+          if missing or skipped:
+              raise SystemExit(f'Missing suites: {sorted(missing)}, skipped tests: {skipped}')
+          PY
+
+      - name: Run executor and relay benchmarks
+        if: "!cancelled() && steps.build.outcome == 'success' && (matrix.name == 'build-and-test' || matrix.name == 'build-folly')"
+        run: build-ci/ssh_jump_perf_bench --tasks 10000 --rounds 3
+
+      - name: Publish test report and logs
+        if: "!cancelled()"
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: ${{ inputs.revision }}-${{ matrix.name }}-${{ github.run_attempt }}
+          path: |
+            ctest.xml
+            build-ci/Testing/Temporary/LastTest.log
+            build-ci/CMakeFiles/*.log
+          retention-days: 7
+          if-no-files-found: warn
+
+  docker-e2e:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.revision }}
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        id: buildx
+
+      - name: Warm the shared Folly build stage for Compose
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: folly-builder
+          cache-from: type=gha,scope=ssh-jumper-folly
+          cache-to: type=gha,scope=ssh-jumper-folly,mode=max,ignore-error=true
+
+      - name: Test the server, four agents and client
+        env:
+          BUILDX_BUILDER: ${{ steps.buildx.outputs.name }}
+          COMPOSE_BAKE: "true"
+        run: |
+          for key in JUMP_PASS DEVELOPER_PASS OPS_PASS AGENT_ROOT_PASSWORD CLUSTER_SHARED_TOKEN ADMIN_TOKEN; do
+            value=$(openssl rand -hex 24)
+            echo "::add-mask::$value"
+            export "$key=$value"
+          done
+          export SERVER_USERS="admin:$JUMP_PASS,developer:$DEVELOPER_PASS,ops:$OPS_PASS"
+          bash docker/test.sh
+
+  # Existing formatting and static-analysis findings remain advisory.
+  lint:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.revision }}
+          persist-credentials: false
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates clang-format clang-tidy cmake libssl-dev ninja-build pkg-config
+
+      - name: clang-format check
+        id: format
+        continue-on-error: true
+        run: |
+          clang-format --dry-run --Werror \
+            src/*.cpp include/*.h tests/*.cpp tests/*.h func_tests/*.cpp func_tests/*.h
+
+      - name: clang-tidy check
+        run: |
+          cmake -S . -B build-lint -G Ninja -DENABLE_FOLLY=OFF -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+          clang-tidy -p build-lint src/*.cpp
+
+      - name: Report formatting issues
+        if: steps.format.outcome == 'failure'
+        run: exit 1

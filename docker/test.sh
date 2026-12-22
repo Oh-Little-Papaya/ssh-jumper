@@ -118,6 +118,11 @@ cleanup() {
 }
 
 cleanup_on_exit() {
+    local status=$?
+    if [ "$status" -ne 0 ]; then
+        $COMPOSE ps -a || true
+        $COMPOSE logs --tail=30 jump-server web-server-01 || true
+    fi
     if [ "$KEEP_TEST_ENV" = "1" ]; then
         log_warn "KEEP_TEST_ENV=1，跳过测试后清理"
         return
@@ -128,11 +133,12 @@ cleanup_on_exit() {
 
 build_images() {
     log_info "构建镜像..."
+    # All four agents share one image. Export each tag only once with Buildx.
+    local flags=()
     if [ "${NO_CACHE_BUILD:-0}" = "1" ]; then
-        $COMPOSE build --no-cache
-    else
-        $COMPOSE build
+        flags+=(--no-cache)
     fi
+    $COMPOSE build "${flags[@]}" jump-server web-server-01 jump-client
     log_pass "镜像构建完成"
 }
 
@@ -156,7 +162,7 @@ test_folly_mode() {
     log_info "检查 Folly 优化模式..."
     local logs
     logs="$($COMPOSE logs jump-server 2>&1 || true)"
-    if echo "$logs" | grep -q "Performance optimization: Folly enabled"; then
+    if grep -q "Performance optimization: Folly enabled" <<< "$logs"; then
         log_pass "Folly 优化已启用"
     else
         if [ "${ALLOW_FOLLY_FALLBACK:-0}" = "1" ]; then
@@ -173,7 +179,7 @@ test_agent_registration() {
     local logs
     logs="$($COMPOSE logs jump-server 2>&1 || true)"
     for agent in web-server-01 api-server-01 db-server-01 cache-server-01; do
-        if echo "$logs" | grep -q "$agent"; then
+        if grep -q "$agent" <<< "$logs"; then
             log_pass "Agent 已注册: $agent"
         else
             log_fail "Agent 注册缺失: $agent"

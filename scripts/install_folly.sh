@@ -3,6 +3,7 @@ set -euo pipefail
 
 FOLLY_TAG="${FOLLY_TAG:-v2024.08.19.00}"
 FOLLY_PREFIX="${FOLLY_PREFIX:-/usr/local}"
+ENSURE_DEPS=0
 BUILD_ROOT="$(mktemp -d /tmp/folly-build.XXXXXX)"
 
 cleanup() {
@@ -16,6 +17,7 @@ Usage: $(basename "$0") [OPTIONS]
 
 Options:
   --prefix PATH          Install prefix (default: /usr/local)
+  --ensure-deps          Install system dependencies even on a prefix cache hit
   -h, --help             Show this help message
 EOF
 }
@@ -25,6 +27,10 @@ while [[ $# -gt 0 ]]; do
         --prefix)
             FOLLY_PREFIX="$2"
             shift 2
+            ;;
+        --ensure-deps)
+            ENSURE_DEPS=1
+            shift
             ;;
         -h|--help)
             usage
@@ -44,9 +50,12 @@ else
     SUDO="sudo"
 fi
 
-# Skip the build if Folly is already installed at the requested prefix.
-if [[ -f "${FOLLY_PREFIX}/lib/cmake/folly/folly-config.cmake" ]] || \
-   [[ -f "${FOLLY_PREFIX}/lib64/cmake/folly/folly-config.cmake" ]]; then
+folly_installed() {
+    [[ -f "${FOLLY_PREFIX}/lib/cmake/folly/folly-config.cmake" ||
+       -f "${FOLLY_PREFIX}/lib64/cmake/folly/folly-config.cmake" ]]
+}
+
+if [[ "$ENSURE_DEPS" == 0 ]] && folly_installed; then
     echo "[INFO] Folly is already installed at ${FOLLY_PREFIX}; skipping build"
     exit 0
 fi
@@ -114,6 +123,11 @@ install_folly_dependencies "${PKG_MANAGER}"
 if [[ -f /usr/lib/x86_64-linux-gnu/libgflags.so ]] && [[ ! -e /usr/lib/x86_64-linux-gnu/libgflags_shared.so ]]; then
     echo "[INFO] Creating libgflags_shared.so compatibility symlink..."
     $SUDO ln -sf /usr/lib/x86_64-linux-gnu/libgflags.so /usr/lib/x86_64-linux-gnu/libgflags_shared.so
+fi
+
+if folly_installed; then
+    echo "[INFO] Using cached Folly at ${FOLLY_PREFIX}"
+    exit 0
 fi
 
 echo "[INFO] Building Folly ${FOLLY_TAG}..."

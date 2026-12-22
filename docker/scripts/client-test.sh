@@ -149,12 +149,12 @@ test_interactive_menu() {
     
     log_info "发送 'h' 命令获取帮助..."
     
-    # 发送 'h' 然后 'q' 退出；适当拉长等待，减少时序抖动
+    # 进入帮助后先回车返回菜单，再退出。
     local output cleaned
-    output="$(capture_session_with_retry "$JUMP_USER" "$JUMP_PASS" "sleep 2; echo h; sleep 2; echo q" 35 5 "快速操作指南|快捷命令|连接方式|资产列表|请输入序号")"
+    output="$(capture_session_with_retry "$JUMP_USER" "$JUMP_PASS" "sleep 2; echo h; sleep 1; echo; sleep 1; echo q" 35 5 "输入序号、资产 ID 或主机名")"
     cleaned="$(echo "$output" | strip_ansi)"
 
-    if echo "$cleaned" | grep -E -q "快速操作指南|快捷命令|连接方式|帮助|资产列表|请输入序号"; then
+    if echo "$cleaned" | grep -E -q "输入序号、资产 ID 或主机名"; then
         log_success "交互式菜单响应正常"
         echo "$cleaned" | head -20
         return 0
@@ -284,27 +284,31 @@ test_search_function() {
     local suffix_output suffix_clean
 
     log_info "测试模糊搜索 'web'..."
-    web_output="$(capture_session_once "$JUMP_USER" "$JUMP_PASS" "sleep 1; echo web; sleep 2; echo exit; sleep 1; echo q" 35)"
+    web_output="$(capture_session_once "$JUMP_USER" "$JUMP_PASS" "sleep 1; echo web; sleep 1; echo 1; sleep 2; echo exit; sleep 1; echo q" 35)"
     web_clean="$(echo "$web_output" | strip_ansi)"
-    if ! echo "$web_clean" | grep -E -q "正在连接到 .*web-server-01" || \
+    if ! grep -q "输入序号确认" <<< "$web_clean" || \
+       ! echo "$web_clean" | grep -E -q "正在连接到 .*web-server-01" || \
        echo "$web_clean" | grep -q "连接失败"; then
         log_error "模糊搜索 'web' 失败"
         return 1
     fi
 
     log_info "测试前缀搜索 '^api'..."
-    api_output="$(capture_session_once "$JUMP_USER" "$JUMP_PASS" "sleep 1; echo ^api; sleep 2; echo exit; sleep 1; echo q" 35)"
+    api_output="$(capture_session_once "$JUMP_USER" "$JUMP_PASS" "sleep 1; echo ^api; sleep 1; echo 1; sleep 2; echo exit; sleep 1; echo q" 35)"
     api_clean="$(echo "$api_output" | strip_ansi)"
-    if ! echo "$api_clean" | grep -E -q "正在连接到 .*api-server-01" || \
+    if ! grep -q "输入序号确认" <<< "$api_clean" || \
+       ! echo "$api_clean" | grep -E -q "正在连接到 .*api-server-01" || \
        echo "$api_clean" | grep -q "连接失败"; then
         log_error "前缀搜索 '^api' 失败"
         return 1
     fi
 
     log_info "测试后缀搜索 '\$01'..."
-    suffix_output="$(capture_session_once "$JUMP_USER" "$JUMP_PASS" "sleep 1; printf '%s\n' '\$01'; sleep 1; echo q" 25)"
+    suffix_output="$(capture_session_once "$JUMP_USER" "$JUMP_PASS" "sleep 1; printf '%s\n' '\$01'; sleep 1; echo; sleep 1; echo q" 25)"
     suffix_clean="$(echo "$suffix_output" | strip_ansi)"
-    if ! echo "$suffix_clean" | grep -E -q "找到多个匹配项|请输入序号选择"; then
+    if ! grep -q "输入序号确认" <<< "$suffix_clean" ||
+       ! grep -Fq '4. web-server-01 [web-server-01]' <<< "$suffix_clean" ||
+       grep -q "正在连接到 " <<< "$suffix_clean"; then
         log_error "后缀搜索 '\$01' 失败"
         return 1
     fi
