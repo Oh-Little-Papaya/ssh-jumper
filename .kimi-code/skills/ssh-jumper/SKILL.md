@@ -46,7 +46,7 @@ ctest --test-dir build --output-on-failure   # 单元 + 功能 + SSH 会话测�
 
 ## 测试环境(详见 references/testing-env.md)
 
-GitHub Actions 对推送中的各提交、PR 合并结果和手动指定版本运行全套 CTest 和 Docker E2E。具体触发条件与报告见 `docs/performance.md`。
+GitHub Actions 对推送中的各提交、PR 合并结果和手动指定版本运行全套 CTest 和 Docker E2E。另在同一运行器比较两种 Release 构建及各自父版本，覆盖 10,000 个在线会话与 SSH 文件传输。具体触发条件与报告见 `docs/performance.md`。
 
 - `ctest --test-dir build --output-on-failure` 覆盖单元、进程级功能与 Python SSHSessions 测试。ASan、TSan 使用独立构建目录。
 - Docker 完整环境:`docker-compose.yml` + `docker/test.sh`(自动化)、`docker/perf-compare.sh`(Folly ON/OFF 基准)

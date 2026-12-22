@@ -10,6 +10,12 @@
 | 功能测试 | `./build/ssh_jump_func_tests` | 真实拉起 server/agent 子进程:注册、多 Agent、错误 token、TLS、mTLS、端到端 SSH 会话(含 NAT 回拨,依赖本机 ssh/sshd,缺失自动 SKIP) |
 | Docker E2E | `cd docker && ./test.sh` | 完整多容器环境,含 NAT 回拨链路检查 |
 
+## Release 性能测试
+
+`bash tests/perf/run.sh compare` 在同一 Linux 主机串行对比两种执行器和父版本。需要至少两层 Git 历史、CMake、Ninja、ccache、Folly、Python 3.10+、OpenSSH 和 10,256 个文件描述符的硬限制。每档验证 100、1,000、10,000 个活跃菜单，记录登录耗时和资源。64 MiB 文件经 Agent 回拨到隔离 sshd，双向校验。结果在 `perf-results/`。
+
+每周的 `soak.yml` 默认串行跑 6 段各 4 小时，每段重新启动。专用隔离运行器可从 main 手动选择连续模式，等同 `bash tests/perf/run.sh soak 86400`，详见 `docs/performance.md`。
+
 ## Docker 环境
 
 CI 使用独立的临时运行器，自动生成、掩码并传入 Compose 所需凭据，不读取生产密钥。四个 Agent 复用一个镜像。服务端以 `stdbuf -oL` 启动，确保测试能在运行中读到注册和回拨日志。客户端搜索测试需输入序号确认候选，回车取消选择。

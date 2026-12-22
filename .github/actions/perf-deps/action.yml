@@ -1,0 +1,21 @@
+name: Prepare Release benchmarks
+description: Install the common toolchain and Folly on a GitHub-hosted runner
+runs:
+  using: composite
+  steps:
+    - uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2
+      with:
+        key: jammy-perf
+        max-size: 500M
+    - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: ${{ runner.temp }}/folly
+        key: folly-jammy-${{ runner.arch }}-${{ hashFiles('scripts/install_folly.sh') }}
+    - shell: bash
+      run: |
+        sudo ./scripts/install_folly.sh --prefix "$RUNNER_TEMP/folly" --ensure-deps
+        sudo apt-get install -y --no-install-recommends \
+          ccache libssh-dev openssh-client openssh-server openssl python3
+        sudo install -d -m 0755 /run/sshd
+        echo "CMAKE_PREFIX_PATH=$RUNNER_TEMP/folly" >> "$GITHUB_ENV"
+        echo "LD_LIBRARY_PATH=$RUNNER_TEMP/folly/lib:$RUNNER_TEMP/folly/lib64" >> "$GITHUB_ENV"

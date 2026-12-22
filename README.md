@@ -94,4 +94,6 @@ ctest --test-dir build --output-on-failure
 ./build/ssh_jump_perf_bench --tasks 10000 --rounds 3
 ```
 
+每次提交自动对比标准线程池与 Folly 的 Release 性能，覆盖 10,000 个 SSH 菜单会话和 64 MiB 双向文件传输。查看 [CI 报告](https://github.com/Oh-Little-Papaya/ssh-jumper/actions/workflows/ci.yml)及[长时间稳定性测试](https://github.com/Oh-Little-Papaya/ssh-jumper/actions/workflows/soak.yml)。
+
 详见[配置](docs/configuration.md)、[部署](docs/deployment.md)、[架构](docs/architecture.md)、[协议](docs/protocol.md)、[性能与回归测试](docs/performance.md)和 [Docker 测试环境](docker/README.md)。

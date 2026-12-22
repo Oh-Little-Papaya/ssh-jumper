@@ -1,0 +1,32 @@
+name: Hosted stability segment
+
+on:
+  workflow_call:
+    inputs:
+      segment:
+        required: true
+        type: number
+
+permissions:
+  contents: read
+
+jobs:
+  soak:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/perf-deps
+      - name: Hold both builds for four hours
+        run: bash tests/perf/run.sh soak 14400
+      - name: Save segment metrics
+        if: "!cancelled()"
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: soak-${{ inputs.segment }}-${{ github.run_attempt }}
+          path: perf-results/
+          retention-days: 30
+          if-no-files-found: warn

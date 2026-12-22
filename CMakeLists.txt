@@ -390,9 +390,12 @@ if(BUILD_TESTING)
 
     # Performance benchmark (only when explicitly requested).
     if(BUILD_BENCHMARKS)
+        add_executable(ssh_jump_load tests/perf/ssh_load.cpp)
+        target_link_libraries(ssh_jump_load PRIVATE sshjump_static)
         add_executable(ssh_jump_perf_bench tests/benchmark_forward_executor.cpp)
         target_link_libraries(ssh_jump_perf_bench PRIVATE sshjump_static)
         if(ENABLE_ASAN)
+            sshjump_add_asan(ssh_jump_load)
             sshjump_add_asan(ssh_jump_perf_bench)
         endif()
     endif()

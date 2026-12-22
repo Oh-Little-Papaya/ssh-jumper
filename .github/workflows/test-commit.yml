@@ -21,10 +21,10 @@ jobs:
         include:
           - name: build-and-test
             type: Debug
-            options: -DENABLE_FOLLY=OFF -DBUILD_BENCHMARKS=ON
+            options: -DENABLE_FOLLY=OFF
           - name: build-folly
             type: Release
-            options: -DENABLE_FOLLY=ON -DBUILD_BENCHMARKS=ON
+            options: -DENABLE_FOLLY=ON
           - name: build-asan
             type: Debug
             options: -DENABLE_FOLLY=OFF -DENABLE_ASAN=ON
@@ -92,10 +92,6 @@ jobs:
               raise SystemExit(f'Missing suites: {sorted(missing)}, skipped tests: {skipped}')
           PY
 
-      - name: Run executor and relay benchmarks
-        if: "!cancelled() && steps.build.outcome == 'success' && (matrix.name == 'build-and-test' || matrix.name == 'build-folly')"
-        run: build-ci/ssh_jump_perf_bench --tasks 10000 --rounds 3
-
       - name: Publish test report and logs
         if: "!cancelled()"
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
@@ -106,6 +102,27 @@ jobs:
             build-ci/Testing/Temporary/LastTest.log
             build-ci/CMakeFiles/*.log
           retention-days: 7
+          if-no-files-found: warn
+
+  release-perf:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.revision }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: ./.github/actions/perf-deps
+      - name: Measure both Release builds and check against their first parent
+        run: bash tests/perf/run.sh compare
+      - name: Publish performance report and samples
+        if: "!cancelled()"
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: ${{ inputs.revision }}-release-perf-${{ github.run_attempt }}
+          path: perf-results/
+          retention-days: 30
           if-no-files-found: warn
 
   docker-e2e:
