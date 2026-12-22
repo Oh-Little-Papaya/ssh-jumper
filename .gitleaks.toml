@@ -1,0 +1,51 @@
+title = "Project credential checks"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "tushare-credential"
+description = "Literal TuShare token"
+regex = '''(?i)\b([a-f0-9]{56})\b'''
+secretGroup = 1
+
+[[rules]]
+id = "tq-auth-literal"
+description = "TqAuth literals or nonempty credential defaults"
+regex = '''(?i)(?:TqAuth\s*\(\s*["'][^"'\r\n]+["']\s*,\s*|(?:getenv|environ\.get)\(\s*["']TQ_(?:[A-Z_]*_)?(?:PASS|USER)["']\s*,\s*)["']([^"'\r\n]+)["']'''
+secretGroup = 1
+[[rules.allowlists]]
+regexes = ['''^(?:信易密码|账号密码|密码|你的密码|您的密码|快期密码|快期账号密码|天勤密码|your_password)$''']
+
+[[rules]]
+id = "embedded-service-password"
+description = "Connection string with inline credentials"
+regex = '''(?i)\b(?:mysql(?:\+\w+)?|postgres(?:ql)?|redis|socks5?|http2?|https|ws|wss|tls)://[^\s/@:$\x7b<]+:([^\s/@$\x7b<]{4,})@'''
+secretGroup = 1
+
+[[rules]]
+id = "credentials-in-config"
+description = "Inline database, proxy or service password"
+regex = '''(?i)(?:^|[\s"'])(?:\w*_)?(?:PASSWORD|PASS|PASSWD|TUSHARE_TOKEN|OPENAI_API_KEY|API_KEY|SECRET)["']?\s*[:=]\s*["']([^\s"'$\x7b<]{8,})["']'''
+secretGroup = 1
+[[rules.allowlists]]
+regexes = ['''(?i)^(?:your[_-].*|example[_-].*|\*+|x+)$''']
+
+[[rules]]
+id = "unquoted-password"
+description = "Unquoted password or proxy configuration"
+regex = '''(?im)^\s*(?:-\s+)?(?:\w*_)?(?:password|pass|passwd|secret|api_key|tushare_token)\s*[:=]\s*([A-Za-z0-9_./+=!@%:-]{12,})\s*(?:#.*)?$'''
+secretGroup = 1
+[[rules.allowlists]]
+regexes = ['''(?i)^(?:your[_-].*|example[_-].*|__LOCAL_PASS__|x+)$''']
+
+[[rules]]
+id = "session-cookie-literal"
+description = "Literal session or HTTP cookie"
+regex = '''(?i)(?:\bkbzw__\w+\s*=\s*|["']cookie["']\s*:\s*["'])([^"'\r\n;]{12,})'''
+secretGroup = 1
+
+[[rules]]
+id = "sensitive-local-file"
+description = "Credentials, environment, or private host key file"
+path = '''(^|/)(?:\.env(?:\.(?:prod|production|local|development|test|staging))?|\.secrets/.*|\.vscode-upload\.json|[^/]+\.auth|id_(?:ed25519|rsa|ecdsa)|host_key(?:_ecdsa)?|ssh_host_[a-z0-9]+_key)$'''

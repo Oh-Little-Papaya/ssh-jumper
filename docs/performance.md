@@ -79,3 +79,7 @@ ctest --test-dir build --output-on-failure
 ```bash
 TASKS=50000 WORK=300 ROUNDS=7 ./docker/perf-compare.sh
 ```
+
+## 凭据检查
+
+推送和 PR 触发独立的 Credential checks 工作流。本地可安装 Gitleaks 8.28.0，按仓库根目录 CREDENTIALS.md 启用暂存区检查。禁止提交主机私钥、用户配置和实际令牌。

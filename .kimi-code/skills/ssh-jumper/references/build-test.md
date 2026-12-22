@@ -54,3 +54,7 @@ ctest --test-dir build --output-on-failure   # 全量
 ## 验证构建
 
 `-DENABLE_FOLLY=ON` 缺依赖时必须失败，检查 `compile_commands.json` 中的 `-DSSHJUMP_USE_FOLLY`。`-DENABLE_TSAN=ON` 与 ASan 分开构建。测试需 Python 3、OpenSSH、可用的 PTY 和 OpenSSL CLI。基准使用生产 ForwardExecutor，分别输出调度吞吐和本机转发往返延时。
+
+## 凭据检查
+
+推送和 PR 触发独立的 Credential checks 工作流。本地可安装 Gitleaks 8.28.0，按仓库根目录 CREDENTIALS.md 启用暂存区检查。禁止提交主机私钥、用户配置和实际令牌。
