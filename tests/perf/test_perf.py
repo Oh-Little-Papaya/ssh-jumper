@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from benchmark import check_growth
 from report import compare
-from micro import REPEATS, paired
+from micro import REPEATS, paired, sample
 
 
 class PerformanceChecks(unittest.TestCase):
@@ -24,13 +24,11 @@ class PerformanceChecks(unittest.TestCase):
                         relay_rtt_us_p99=20) for _ in range(REPEATS)],
             files=[dict(upload_mib_s=100, download_mib_s=100, upload_ready_ms=10,
                         download_ready_ms=10) for _ in range(3)])
-        for mode in ["folly", "std"]:
-            for version in ["parent", "current"]:
-                (self.root / f"{version}-{mode}.json").write_text(
-                    json.dumps(dict(self.test_data, mode=mode)))
+        self.test_data["mode"] = "folly"
+        (self.root / "parent.json").write_text(json.dumps(self.test_data))
 
     def evaluate(self):
-        (self.root / "current-std.json").write_text(json.dumps(dict(self.test_data, mode="std")))
+        (self.root / "current.json").write_text(json.dumps(self.test_data))
         with contextlib.redirect_stdout(io.StringIO()):
             return compare(self.root)
 
@@ -51,9 +49,9 @@ class PerformanceChecks(unittest.TestCase):
         with patch("micro.sample", return_value={"p50_tps": 1}) as run, contextlib.redirect_stdout(io.StringIO()):
             paired(self.root)
         names = [call.args[0].name for call in run.call_args_list]
-        self.assertEqual(len(names), 4 * REPEATS)
-        self.assertEqual(names[:4], ["parent-std", "current-std", "current-folly", "parent-folly"])
-        self.assertEqual(names[4:8], names[:4][::-1])
+        self.assertEqual(len(names), 2 * REPEATS)
+        self.assertEqual(names[:2], ["parent", "current"])
+        self.assertEqual(names[2:4], names[:2][::-1])
 
     def test_regression_directions(self):
         for sample in self.test_data["files"]:
@@ -63,7 +61,15 @@ class PerformanceChecks(unittest.TestCase):
         self.test_data["load"]["100"]["refresh"]["server_rss_mib"] = 50
         errors = self.evaluate()
         self.assertEqual(len(errors), 3)
-        self.assertTrue(all(e.startswith("std ") for e in errors))
+        self.assertTrue(all(e.startswith("folly ") for e in errors))
+
+    def test_reject_other_executor(self):
+        self.test_data["mode"] = "std"
+        with self.assertRaises(ValueError):
+            self.evaluate()
+        with patch("micro.sp.check_output", return_value="MODE=std"):
+            with self.assertRaises(RuntimeError):
+                sample(self.root)
 
     def test_incomplete_load_fails(self):
         self.test_data["load"]["100"]["refresh"]["samples"] = 99

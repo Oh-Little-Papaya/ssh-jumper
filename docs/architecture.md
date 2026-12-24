@@ -9,7 +9,7 @@ flowchart TD
   A["SSH 客户端"] --> B["SSHServer 接入与限额"]
   B --> C["IoReactor 会话线程"]
   C --> D["认证与资产授权"]
-  D --> E["拨号线程池"]
+  D --> E["Folly 拨号线程池"]
   E --> F["ClusterManager 控制面"]
   F --> G["Agent 拨号与回拨"]
   G --> H["Agent 非阻塞中继"]
@@ -29,7 +29,7 @@ flowchart TD
 
 ## Agent
 
-`src/agent_client.cpp` 在首次注册后由一个控制线程处理心跳、转发请求、断线与退避重连。`src/cluster_forward.cpp` 中的 `ForwardExecutor` 使用有界拨号队列，后端是内部 `ThreadPool` 或 Folly CPU 线程池。成功拨号后将套接字对交给 Agent 自己的 `IoReactor`，每个方向最多保留 16 KiB 待写数据。半关闭只向对应方向发送 EOF，另一个方向可以继续传输。退出时先停止控制线程，再等待运行中的拨号任务，最后释放中继。
+`src/agent_client.cpp` 在首次注册后由一个控制线程处理心跳、转发请求、断线与退避重连。`src/cluster_forward.cpp` 中的 `ForwardExecutor` 与服务端拨号共用 `ThreadPool` 封装，各自持有独立的 `folly::CPUThreadPoolExecutor`。队列只统计等待中的任务，满时拒绝新任务，停机时可取消排队任务并等待已启动的任务完成。成功拨号后将套接字对交给 Agent 自己的 `IoReactor`，每个方向最多保留 16 KiB 待写数据。半关闭只向对应方向发送 EOF，另一个方向可以继续传输。退出时先停止控制线程，再等待运行中的拨号任务，最后释放中继。
 
 ## NAT 回拨穿透(反向隧道)
 
@@ -73,7 +73,7 @@ src/asset_manager.cpp       资产目录
 src/node_registry.cpp       子节点注册表
 src/session_recorder.cpp    会话录制
 src/event_loop.cpp          epoll 事件循环
-src/thread_pool.cpp         线程池
+src/thread_pool.cpp         Folly 任务调度与队列限流
 src/config_manager.cpp      用户/权限配置加载与持久化
 include/                    上述模块的头文件
 tests/                      单元测试(Catch2)
@@ -86,4 +86,4 @@ docs/protocol.md            控制通道线协议
 - C++17,CMake >= 3.16;单配置生成器默认 `RelWithDebInfo`。
 - libssh >= 0.10(系统包优先,否则 FetchContent 构建 0.11.4 并自动套用 BN_CTX 泄漏补丁,见 `cmake/patches/`)。
 - OpenSSL 优先 >= 3.0,回退 1.1.1 时 CMake 告警(EOL)。
-- nlohmann/json 必需;Folly 可选(`ENABLE_FOLLY=AUTO/ON/OFF`),仅用于转发执行器等性能优化,AUTO 缺失时回退到固定线程池，显式 ON 缺失时配置失败。
+- nlohmann/json 与 Folly 为必需依赖。节点注册表使用 `folly::F14FastMap`。

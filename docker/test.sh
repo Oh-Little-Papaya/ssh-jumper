@@ -159,17 +159,13 @@ start_services() {
 }
 
 test_folly_mode() {
-    log_info "检查 Folly 优化模式..."
+    log_info "检查 Folly 执行器..."
     local logs
     logs="$($COMPOSE logs jump-server 2>&1 || true)"
-    if grep -q "Performance optimization: Folly enabled" <<< "$logs"; then
-        log_pass "Folly 优化已启用"
+    if grep -q "Execution backend: Folly" <<< "$logs"; then
+        log_pass "Folly 执行器已启用"
     else
-        if [ "${ALLOW_FOLLY_FALLBACK:-0}" = "1" ]; then
-            log_warn "未检测到 Folly 启用日志，当前按 ALLOW_FOLLY_FALLBACK=1 允许 std 回退"
-        else
-            log_fail "未检测到 Folly 启用日志（默认要求必须启用 Folly）"
-        fi
+        log_fail "未检测到 Folly 执行器启动日志"
     fi
 }
 

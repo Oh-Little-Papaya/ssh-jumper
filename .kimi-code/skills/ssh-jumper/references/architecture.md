@@ -9,7 +9,7 @@ flowchart TD
   A["SSH 客户端"] --> B["SSHServer 接入与限额"]
   B --> C["IoReactor 会话线程"]
   C --> D["认证与资产授权"]
-  D --> E["拨号线程池"]
+  D --> E["Folly 拨号线程池"]
   E --> F["ClusterManager 控制面"]
   F --> G["Agent 拨号与回拨"]
   G --> H["Agent 非阻塞中继"]
@@ -29,6 +29,6 @@ flowchart TD
 
 ## Agent
 
-`src/agent_client.cpp` 在首次注册后由一个控制线程处理心跳、转发请求、断线与退避重连。`src/cluster_forward.cpp` 中的 `ForwardExecutor` 使用有界拨号队列，后端是内部 `ThreadPool` 或 Folly CPU 线程池。成功拨号后将套接字对交给 Agent 自己的 `IoReactor`，每个方向最多保留 16 KiB 待写数据。半关闭只向对应方向发送 EOF，另一个方向可以继续传输。退出时先停止控制线程，再等待运行中的拨号任务，最后释放中继。
+`src/agent_client.cpp` 在首次注册后由一个控制线程处理心跳、转发请求、断线与退避重连。`src/cluster_forward.cpp` 中的 `ForwardExecutor` 与服务端拨号共用 `ThreadPool` 封装，各自持有独立的 `folly::CPUThreadPoolExecutor`。队列只统计等待中的任务，满时拒绝新任务，停机时可取消排队任务并等待已启动的任务完成。成功拨号后将套接字对交给 Agent 自己的 `IoReactor`，每个方向最多保留 16 KiB 待写数据。半关闭只向对应方向发送 EOF，另一个方向可以继续传输。退出时先停止控制线程，再等待运行中的拨号任务，最后释放中继。
 
 协议与数据流细节见 `docs/architecture.md` 和 `docs/protocol.md`。

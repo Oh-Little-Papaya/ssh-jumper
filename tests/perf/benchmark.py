@@ -79,7 +79,6 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--build", type=Path, required=True)
     parser.add_argument("--driver", type=Path, required=True)
-    parser.add_argument("--mode", choices=["std", "folly"], required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--levels", type=positive, nargs="+", default=[100, 1000, 10000])
     parser.add_argument("--file-mib", type=positive, default=64)
@@ -105,10 +104,10 @@ def main():
     if args.micro_json:
         samples = json.loads(args.micro_json.read_text())
     else:
-        samples = [sample(build, args.mode) for _ in range(1 if args.soak_only else REPEATS)]
-    result = {"mode": args.mode, "levels": levels, "file_mib": args.file_mib,
+        samples = [sample(build) for _ in range(1 if args.soak_only else REPEATS)]
+    result = {"mode": "folly", "levels": levels, "file_mib": args.file_mib,
               "micro": samples, "load": {}, "files": []}
-    print(f"{args.mode} median tasks/s: {statistics.median(r['p50_tps'] for r in result['micro']):.0f}",
+    print(f"Folly median tasks/s: {statistics.median(r['p50_tps'] for r in result['micro']):.0f}",
           flush=True)
     with fixture(build, args.driver.resolve(), levels[-1]) as lab:
         # Fail early if the isolated target cannot authenticate or transfer.
@@ -120,7 +119,7 @@ def main():
             if refresh["server_fds"] < level or not math.isfinite(login["p95_ms"]):
                 raise RuntimeError("Invalid session measurements")
             result["load"][str(level)] = {"login": login, "refresh": refresh}
-            print(f"{args.mode} {level} sessions: login p95 {login['p95_ms']:.2f} ms, "
+            print(f"Folly {level} sessions: login p95 {login['p95_ms']:.2f} ms, "
                   f"refresh {refresh['ops_s']:.0f}/s, RSS {refresh['server_rss_mib']:.1f} MiB",
                   flush=True)
             previous = level

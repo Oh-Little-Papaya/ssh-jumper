@@ -62,7 +62,6 @@ FROM folly-builder AS builder
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:/usr/local/lib/x86_64-linux-gnu/pkgconfig:/usr/local/share/pkgconfig
-ARG PROJECT_ENABLE_FOLLY=ON
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libssh-dev python3 \
@@ -81,13 +80,8 @@ RUN if [ -f /usr/lib/x86_64-linux-gnu/libgflags.so ] && [ ! -e /usr/lib/x86_64-l
     cmake -G Ninja \
       -DCMAKE_BUILD_TYPE=Release \
       -DBUILD_BENCHMARKS=ON \
-      -DENABLE_FOLLY=${PROJECT_ENABLE_FOLLY} \
       -DCMAKE_PREFIX_PATH=/usr/local \
-      .. 2>&1 | tee /tmp/cmake.log && \
-    if [ "${PROJECT_ENABLE_FOLLY}" = "ON" ]; then \
-      grep -Eq "Folly found via CMake package|Folly found via pkg-config" /tmp/cmake.log && \
-      ! grep -q "ENABLE_FOLLY=ON but Folly not found" /tmp/cmake.log; \
-    fi && \
+      .. && \
     cmake --build . -j"$(nproc)" && \
     if [ -e lib/libssh.so.4 ]; then cp -a lib/libssh.so* /usr/local/lib/; fi
 

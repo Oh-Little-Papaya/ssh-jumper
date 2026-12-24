@@ -10,15 +10,14 @@
   - libssh >= 0.10.0（优先系统包；系统版本过低时通过 FetchContent 从源码构建）
   - OpenSSL >= 3.0（推荐；1.1.1 已 EOL，仍可构建但 CMake 会告警，未来版本将移除支持）
   - nlohmann/json
-  - Folly（可选，`ENABLE_FOLLY=AUTO/ON/OFF`，默认自动检测）
+  - Folly（必需，拨号任务执行器和节点注册表使用）
   - Catch2 v2（已 vendored 到 `tests/catch2/`，仅测试使用）
 
 ## 快速构建
 
 ```bash
-# 基本构建（关闭 Folly，使用本地 nlohmann_json）
-cmake -B build -DENABLE_FOLLY=OFF -DBUILD_TESTING=ON \
-      -DCMAKE_PREFIX_PATH=/tmp/nlohmann-json-local/usr
+./scripts/install_folly.sh --ensure-deps
+cmake -B build -DBUILD_TESTING=ON
 cmake --build build -j$(nproc)
 ```
 
@@ -26,8 +25,6 @@ cmake --build build -j$(nproc)
 
 | 选项 | 说明 |
 |------|------|
-| `-DENABLE_FOLLY=AUTO` | 自动检测并使用 Folly（默认） |
-| `-DENABLE_FOLLY=ON/OFF` | 强制启用/禁用 Folly |
 | `-DENABLE_ASAN=ON` | 开启 AddressSanitizer |
 | `-DBUILD_TESTING=ON/OFF` | 是否构建测试（默认 ON） |
 | `-DBUILD_BENCHMARKS=ON` | 构建性能基准 |

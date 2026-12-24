@@ -198,3 +198,49 @@ TEST(forward_half_close_and_shutdown, "SSH") {
     closeSocket(b[0]);
     return true;
 }
+
+TEST(folly_pool_bounds_cancels_and_restarts, "线程池") {
+    std::promise<void> started, release;
+    auto gate = release.get_future();
+    std::atomic<int> completed{0};
+    ThreadPool pool(1, 1);
+    ASSERT_FALSE(pool.submit([] {}));
+    pool.start();
+    ASSERT_FALSE(pool.submit({}));
+    ASSERT_TRUE(pool.submit([&] {
+        started.set_value();
+        gate.wait_for(5s);
+        ++completed;
+    }));
+    ASSERT_TRUE(started.get_future().wait_for(2s) == std::future_status::ready);
+    ASSERT_TRUE(pool.submit([&] { ++completed; }));
+    ASSERT_EQ(1u, pool.queueSize());
+    ASSERT_FALSE(pool.submit([] {}));
+
+    auto stopping = std::async(std::launch::async, [&] { pool.stop(false); });
+    const auto limit = std::chrono::steady_clock::now() + 2s;
+    while (pool.queueSize() != 0 && std::chrono::steady_clock::now() < limit)
+        std::this_thread::sleep_for(1ms);
+    release.set_value();
+    stopping.get();
+    ASSERT_EQ(1, completed.load());
+    ASSERT_EQ(0u, pool.queueSize());
+    ASSERT_FALSE(pool.submit([] {}));
+
+    pool.start();
+    ASSERT_TRUE(pool.submit([&] { ++completed; }));
+    pool.stop();
+    ASSERT_EQ(2, completed.load());
+    return true;
+}
+
+TEST(folly_pool_discards_expired_dials, "线程池") {
+    std::atomic<bool> ran{false};
+    ThreadPool pool(1);
+    pool.start();
+    ASSERT_TRUE(pool.submit([&] { ran = true; }, std::chrono::steady_clock::now() - 1ms));
+    pool.stop();
+    ASSERT_FALSE(ran.load());
+    ASSERT_EQ(0u, pool.queueSize());
+    return true;
+}

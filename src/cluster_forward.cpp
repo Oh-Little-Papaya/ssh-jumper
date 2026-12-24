@@ -29,10 +29,6 @@
 #include "forward_executor.h"
 #include "io_reactor.h"
 
-#ifdef SSHJUMP_USE_FOLLY
-#include <folly/executors/CPUThreadPoolExecutor.h>
-#endif
-
 namespace sshjump {
 
 int connectTcpWithTimeout(const std::string& host, int port, int timeoutMs) {
@@ -171,12 +167,7 @@ struct ForwardExecutor::Impl {
   int idle, queueMs;
   IoReactor io;
   std::atomic<bool> stopping{false};
-  std::atomic<size_t> outstanding{0};
-#ifdef SSHJUMP_USE_FOLLY
-  std::unique_ptr<folly::CPUThreadPoolExecutor> pool;
-#else
   std::unique_ptr<ThreadPool> pool;
-#endif
   Impl(size_t n, int seconds, size_t cap, int ms)
       : threads(n), capacity(cap), idle(seconds), queueMs(ms) {}
 };
@@ -188,12 +179,8 @@ bool ForwardExecutor::start() {
   auto& s = *impl_;
   if (s.pool || s.idle <= 0 || !s.threads || s.threads > 256 ||
       !s.io.start(std::min<size_t>(4, s.threads), s.capacity, s.queueMs)) return false;
-#ifdef SSHJUMP_USE_FOLLY
-  s.pool = std::make_unique<folly::CPUThreadPoolExecutor>(s.threads);
-#else
   s.pool = std::make_unique<ThreadPool>(s.threads, s.capacity);
   s.pool->start();
-#endif
   LOG_INFO("Agent forward threads=" + std::to_string(s.threads) +
            " idle_seconds=" + std::to_string(s.idle) +
            " queue_capacity=" + std::to_string(s.capacity) +
@@ -204,39 +191,14 @@ bool ForwardExecutor::start() {
 ForwardExecutor::~ForwardExecutor() {
   auto& s = *impl_;
   s.stopping = true;
-  if (s.pool) {
-#ifdef SSHJUMP_USE_FOLLY
-    s.pool->join();
-#else
-    s.pool->stop(false);
-#endif
-  }
+  if (s.pool) s.pool->stop(false);
   s.io.stop();
 }
 
 bool ForwardExecutor::submit(std::function<void()> work) {
   auto& s = *impl_;
-  if (!s.pool || !work || s.stopping) return false;
-  if (++s.outstanding > s.capacity) {
-    --s.outstanding;
-    return false;
-  }
-  const auto until = Clock::now() + std::chrono::milliseconds(s.queueMs);
-  auto execute = [&s, until, work = std::move(work)] {
-    --s.outstanding;
-    if (s.stopping) return;
-    if (Clock::now() < until) work();
-    else LOG_WARN("Forward task expired before dial");
-  };
-#ifdef SSHJUMP_USE_FOLLY
-  s.pool->add(std::move(execute));
-#else
-  if (!s.pool->submit(std::move(execute))) {
-    --s.outstanding;
-    return false;
-  }
-#endif
-  return true;
+  return s.pool && !s.stopping &&
+         s.pool->submit(std::move(work), Clock::now() + std::chrono::milliseconds(s.queueMs));
 }
 
 bool ForwardExecutor::bridge(int left, int right) {

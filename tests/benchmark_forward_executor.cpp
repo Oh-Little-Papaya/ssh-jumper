@@ -150,11 +150,7 @@ int main(int argc, char* argv[]) {
     std::vector<double> roundMs;
     roundMs.reserve(static_cast<size_t>(cfg.rounds));
 
-#ifdef SSHJUMP_USE_FOLLY
     const char* mode = "folly";
-#else
-    const char* mode = "std";
-#endif
 
     std::cout << "MODE=" << mode << "\n";
     std::cout << "TASKS=" << cfg.tasks << "\n";

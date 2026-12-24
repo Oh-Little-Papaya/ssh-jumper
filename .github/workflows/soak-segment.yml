@@ -20,7 +20,7 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/perf-deps
-      - name: Hold both builds for four hours
+      - name: Hold Folly Release for four hours
         run: bash tests/perf/run.sh soak 14400
       - name: Save segment metrics
         if: "!cancelled()"

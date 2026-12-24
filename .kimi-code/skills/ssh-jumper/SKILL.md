@@ -12,13 +12,13 @@ C++17 SSH 跳板机:服务端 `ssh_jump_server` + Agent `ssh_jump_agent` + 管�
 ## 构建与测试(详见 references/build-test.md)
 
 ```bash
-cmake -B build -DENABLE_FOLLY=OFF -DBUILD_TESTING=ON \
-      -DCMAKE_PREFIX_PATH=/tmp/nlohmann-json-local/usr
+./scripts/install_folly.sh --ensure-deps
+cmake -B build -DBUILD_TESTING=ON
 cmake --build build -j$(nproc)
 ctest --test-dir build --output-on-failure   # 单元 + 功能 + SSH 会话测试
 ```
 
-- 依赖:libssh>=0.10(系统包优先,否则 FetchContent 0.11.4 + BN_CTX 泄漏补丁)、OpenSSL 优先 3.0(1.1.1 回退有 EOL 告警)、nlohmann/json、Folly 可选(默认 AUTO)
+- 依赖:libssh>=0.10(系统包优先,否则 FetchContent 0.11.4 + BN_CTX 泄漏补丁)、OpenSSL 优先 3.0(1.1.1 回退有 EOL 告警)、nlohmann/json、Folly 必需
 - 默认构建类型 RelWithDebInfo;CMake >= 3.16;加固 flags(stack-protector/PIE/relro/FORTIFY)仅作用于自有 target
 
 ## 运行要点(详见 references/run-deploy.md)
@@ -46,10 +46,10 @@ ctest --test-dir build --output-on-failure   # 单元 + 功能 + SSH 会话测�
 
 ## 测试环境(详见 references/testing-env.md)
 
-GitHub Actions 对推送中的各提交、PR 合并结果和手动指定版本运行全套 CTest 和 Docker E2E。另在同一运行器比较两种 Release 构建及各自父版本，覆盖 10,000 个在线会话与 SSH 文件传输。具体触发条件与报告见 `docs/performance.md`。
+GitHub Actions 对推送中的各提交、PR 合并结果和手动指定版本运行全套 CTest 和 Docker E2E。另在同一运行器比较当前提交和第一父提交的 Folly Release 构建，覆盖 10,000 个在线会话与 SSH 文件传输。具体触发条件与报告见 `docs/performance.md`。
 
 - `ctest --test-dir build --output-on-failure` 覆盖单元、进程级功能与 Python SSHSessions 测试。ASan、TSan 使用独立构建目录。
-- Docker 完整环境:`docker-compose.yml` + `docker/test.sh`(自动化)、`docker/perf-compare.sh`(Folly ON/OFF 基准)
+- Docker 完整环境:`docker-compose.yml` + `docker/test.sh`(自动化)、`docker/perf-compare.sh`(Folly Release 基准)
 
 ## 凭据检查
 

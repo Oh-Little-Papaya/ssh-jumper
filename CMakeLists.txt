@@ -78,6 +78,20 @@ endif()
 find_package(PkgConfig REQUIRED)
 find_package(Threads REQUIRED)
 
+# Both dial paths and the node registry require Folly.
+if(DEFINED ENABLE_FOLLY AND NOT ENABLE_FOLLY)
+    message(FATAL_ERROR "Folly is required. Remove ENABLE_FOLLY from your CMake cache (-UENABLE_FOLLY).")
+endif()
+find_package(folly CONFIG QUIET)
+if(TARGET Folly::folly)
+    set(FOLLY_TARGET Folly::folly)
+elseif(TARGET folly::folly)
+    set(FOLLY_TARGET folly::folly)
+else()
+    pkg_check_modules(FOLLY REQUIRED IMPORTED_TARGET folly)
+    set(FOLLY_TARGET PkgConfig::FOLLY)
+endif()
+
 # libssh: prefer the system package, otherwise fall back to FetchContent.
 option(USE_SYSTEM_LIBSSH "Use system installed libssh" ON)
 
@@ -139,44 +153,6 @@ if(NOT OpenSSL_FOUND)
         "in a future release.")
 else()
     message(STATUS "Using OpenSSL ${OPENSSL_VERSION} (>= 3.0)")
-endif()
-
-# Folly: default to AUTO (use if available, otherwise disable gracefully).
-set(ENABLE_FOLLY "AUTO" CACHE STRING "Enable Folly-based performance optimizations (AUTO/ON/OFF)")
-set_property(CACHE ENABLE_FOLLY PROPERTY STRINGS AUTO ON OFF)
-
-set(FOLLY_ENABLED FALSE)
-set(FOLLY_USING_TARGET FALSE)
-set(FOLLY_TARGET_NAME "")
-if(ENABLE_FOLLY STREQUAL "ON" OR ENABLE_FOLLY STREQUAL "AUTO")
-    find_package(folly CONFIG QUIET)
-    if(folly_FOUND)
-        if(TARGET Folly::folly)
-            set(FOLLY_TARGET_NAME Folly::folly)
-        elseif(TARGET folly::folly)
-            set(FOLLY_TARGET_NAME folly::folly)
-        endif()
-
-        if(FOLLY_TARGET_NAME)
-            set(FOLLY_ENABLED TRUE)
-            set(FOLLY_USING_TARGET TRUE)
-            message(STATUS "Folly found via CMake package target: ${FOLLY_TARGET_NAME}")
-        else()
-            message(STATUS "Folly package found but no imported target exported, trying pkg-config")
-        endif()
-    endif()
-
-    if(NOT FOLLY_ENABLED)
-        pkg_check_modules(FOLLY QUIET folly)
-        if(FOLLY_FOUND)
-            set(FOLLY_ENABLED TRUE)
-            message(STATUS "Folly found via pkg-config: ${FOLLY_VERSION}")
-        elseif(ENABLE_FOLLY STREQUAL "ON")
-            message(FATAL_ERROR "ENABLE_FOLLY=ON requires a usable Folly target or pkg-config package")
-        else()
-            message(STATUS "Folly not found; Folly-based optimizations disabled")
-        endif()
-    endif()
 endif()
 
 # nlohmann/json: prefer system, fall back to FetchContent.
@@ -259,6 +235,7 @@ target_link_libraries(sshjump_static
         OpenSSL::Crypto
         OpenSSL::SSL
         Threads::Threads
+        ${FOLLY_TARGET}
         nlohmann_json::nlohmann_json
 )
 target_compile_definitions(sshjump_static PUBLIC SSHJUMP_VERSION="${PROJECT_VERSION}")
@@ -267,29 +244,8 @@ target_compile_definitions(sshjump_static PUBLIC SSHJUMP_VERSION="${PROJECT_VERS
 add_library(sshjump_node_registry STATIC src/node_registry.cpp)
 target_compile_features(sshjump_node_registry PUBLIC cxx_std_17)
 target_include_directories(sshjump_node_registry PUBLIC ${CMAKE_SOURCE_DIR}/include)
-target_link_libraries(sshjump_node_registry PUBLIC Threads::Threads)
+target_link_libraries(sshjump_node_registry PUBLIC Threads::Threads ${FOLLY_TARGET})
 target_compile_definitions(sshjump_node_registry PRIVATE SSHJUMP_VERSION="${PROJECT_VERSION}")
-
-# Folly support
-if(FOLLY_ENABLED)
-    target_compile_definitions(sshjump_static PUBLIC SSHJUMP_USE_FOLLY)
-    target_compile_definitions(sshjump_node_registry PUBLIC SSHJUMP_USE_FOLLY)
-    if(FOLLY_USING_TARGET)
-        target_link_libraries(sshjump_static PUBLIC ${FOLLY_TARGET_NAME})
-        target_link_libraries(sshjump_node_registry PUBLIC ${FOLLY_TARGET_NAME})
-    else()
-        if(FOLLY_INCLUDE_DIRS)
-            target_include_directories(sshjump_static PUBLIC ${FOLLY_INCLUDE_DIRS})
-            target_include_directories(sshjump_node_registry PUBLIC ${FOLLY_INCLUDE_DIRS})
-        endif()
-        if(FOLLY_LIBRARY_DIRS)
-            target_link_directories(sshjump_static PUBLIC ${FOLLY_LIBRARY_DIRS})
-            target_link_directories(sshjump_node_registry PUBLIC ${FOLLY_LIBRARY_DIRS})
-        endif()
-        target_link_libraries(sshjump_static PUBLIC ${FOLLY_LIBRARIES})
-        target_link_libraries(sshjump_node_registry PUBLIC ${FOLLY_LIBRARIES})
-    endif()
-endif()
 
 # Main executables
 add_executable(ssh_jump_server src/main.cpp)
@@ -433,7 +389,7 @@ message(STATUS "=== SSH Jump Server Build Configuration ===")
 message(STATUS "Version: ${PROJECT_VERSION}")
 message(STATUS "C++ Standard: ${CMAKE_CXX_STANDARD}")
 message(STATUS "Build Type: ${CMAKE_BUILD_TYPE}")
-message(STATUS "Folly Support: ${FOLLY_ENABLED}")
+message(STATUS "Folly: ${FOLLY_TARGET}")
 if(LIBSSH_VERSION)
     message(STATUS "libssh: ${LIBSSH_VERSION}")
 else()

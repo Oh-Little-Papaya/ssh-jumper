@@ -7,22 +7,22 @@ import sys
 REPEATS = 5
 
 
-def sample(build, mode):
+def sample(build):
     output = sp.check_output([build / "ssh_jump_perf_bench", "--tasks", "100000",
                               "--work", "200", "--rounds", "5"], text=True, timeout=180)
     values = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
-    if values["MODE"] != mode:
-        raise RuntimeError(f"Expected {mode}, got {values['MODE']}")
+    if values["MODE"] != "folly":
+        raise RuntimeError(f"Expected folly, got {values['MODE']}")
     return {key.lower(): float(values[key]) for key in
             ("P50_TPS", "RELAY_RTT_US_P50", "RELAY_RTT_US_P95", "RELAY_RTT_US_P99")}
 
 
 def paired(work):
-    builds = ["parent-std", "current-std", "current-folly", "parent-folly"]
+    builds = ["parent", "current"]
     results = {name: [] for name in builds}
     for i in range(REPEATS):
         for name in (builds if i % 2 == 0 else reversed(builds)):
-            result = sample(work / name, name.split("-")[1])
+            result = sample(work / name)
             results[name].append(result)
             print(f"Pair {i+1} {name} {result['p50_tps']:.0f} tasks/s", flush=True)
     for name, samples in results.items():

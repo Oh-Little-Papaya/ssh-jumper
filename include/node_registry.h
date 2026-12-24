@@ -8,9 +8,7 @@
 
 #include "common.h"
 
-#ifdef SSHJUMP_USE_FOLLY
 #include <folly/container/F14Map.h>
-#endif
 
 namespace sshjump {
 
@@ -36,13 +34,8 @@ struct ChildNodeInfo {
     }
 };
 
-#ifdef SSHJUMP_USE_FOLLY
 template <typename K, typename V>
 using NodeMap = folly::F14FastMap<K, V>;
-#else
-template <typename K, typename V>
-using NodeMap = std::unordered_map<K, V>;
-#endif
 
 // ============================================
 // 子节点注册表

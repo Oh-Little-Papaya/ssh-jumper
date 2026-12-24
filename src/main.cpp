@@ -11,7 +11,6 @@
 
 #include "common.h"
 #include "event_loop.h"
-#include "thread_pool.h"
 #include "ssh_server.h"
 #include "cluster_manager.h"
 #include "asset_manager.h"
@@ -814,11 +813,7 @@ int main(int argc, char* argv[]) {
     printVersion();
     std::cout << '\n';
 
-#ifdef SSHJUMP_USE_FOLLY
-    LOG_INFO("Performance optimization: Folly enabled");
-#else
-    LOG_INFO("Performance optimization: Folly disabled (std fallback)");
-#endif
+    LOG_INFO("Execution backend: Folly");
     
     // 初始化 libssh
     int ret = ssh_init();

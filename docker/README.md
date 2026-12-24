@@ -290,16 +290,16 @@ docker exec -it jump-client bash
 /usr/local/bin/client-test.sh
 ```
 
-### Folly ON/OFF 性能对比
+### Folly Release 微基准
 
 ```bash
-# 在 Docker builder 镜像中对比 Folly 开关性能
+# 在 Docker builder 镜像中测试当前版本的任务吞吐和中继延迟
 ./docker/perf-compare.sh
 
 # 自定义参数
 TASKS=50000 WORK=300 ROUNDS=7 ./docker/perf-compare.sh
 
-# 保留对比镜像与构建缓存
+# 保留本次构建的镜像，构建缓存始终保留
 KEEP_ARTIFACTS=1 ./docker/perf-compare.sh
 ```
 

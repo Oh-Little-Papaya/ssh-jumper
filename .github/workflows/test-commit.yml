@@ -21,48 +21,25 @@ jobs:
         include:
           - name: build-and-test
             type: Debug
-            options: -DENABLE_FOLLY=OFF
+            options: ""
           - name: build-folly
             type: Release
-            options: -DENABLE_FOLLY=ON
+            options: ""
           - name: build-asan
             type: Debug
-            options: -DENABLE_FOLLY=OFF -DENABLE_ASAN=ON
+            options: -DENABLE_ASAN=ON
           - name: build-tsan
             type: Debug
-            options: -DENABLE_FOLLY=OFF -DENABLE_TSAN=ON
+            options: -DENABLE_TSAN=ON
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ inputs.revision }}
           persist-credentials: false
 
-      - uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2
+      - uses: ./.github/actions/perf-deps
         with:
-          key: jammy-${{ matrix.name }}
-          max-size: 500M
-
-      - name: Install build and SSH test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential ca-certificates ccache cmake libssh-dev libssl-dev \
-            ninja-build openssh-client openssh-server openssl pkg-config python3
-          sudo install -d -m 0755 /run/sshd
-
-      - name: Cache the Folly installation
-        if: matrix.name == 'build-folly'
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
-        with:
-          path: ${{ runner.temp }}/folly
-          key: folly-jammy-${{ runner.arch }}-${{ hashFiles('scripts/install_folly.sh') }}
-
-      - name: Install Folly and its system dependencies
-        if: matrix.name == 'build-folly'
-        run: |
-          sudo ./scripts/install_folly.sh --prefix "$RUNNER_TEMP/folly" --ensure-deps
-          echo "CMAKE_PREFIX_PATH=$RUNNER_TEMP/folly" >> "$GITHUB_ENV"
-          echo "LD_LIBRARY_PATH=$RUNNER_TEMP/folly/lib:$RUNNER_TEMP/folly/lib64" >> "$GITHUB_ENV"
+          cache-key: ${{ matrix.name }}
 
       - name: Configure and build
         id: build
@@ -70,9 +47,6 @@ jobs:
           cmake -S . -B build-ci -G Ninja -DBUILD_TESTING=ON \
             -DCMAKE_BUILD_TYPE=${{ matrix.type }} ${{ matrix.options }} \
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          if [[ '${{ matrix.name }}' == build-folly ]]; then
-            grep -q -- '-DSSHJUMP_USE_FOLLY' build-ci/compile_commands.json
-          fi
           cmake --build build-ci --parallel 2
 
       - name: Run all registered tests
@@ -114,7 +88,7 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
       - uses: ./.github/actions/perf-deps
-      - name: Measure both Release builds and check against their first parent
+      - name: Compare Folly Release with the first parent
         run: bash tests/perf/run.sh compare
       - name: Publish performance report and samples
         if: "!cancelled()"
@@ -170,11 +144,10 @@ jobs:
           ref: ${{ inputs.revision }}
           persist-credentials: false
 
-      - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            ca-certificates clang-format clang-tidy cmake libssl-dev ninja-build pkg-config
+      - uses: ./.github/actions/perf-deps
+        with:
+          cache-key: lint
+      - run: sudo apt-get install -y --no-install-recommends clang-format clang-tidy
 
       - name: clang-format check
         id: format
@@ -185,7 +158,7 @@ jobs:
 
       - name: clang-tidy check
         run: |
-          cmake -S . -B build-lint -G Ninja -DENABLE_FOLLY=OFF -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+          cmake -S . -B build-lint -G Ninja -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
           clang-tidy -p build-lint src/*.cpp
 
       - name: Report formatting issues

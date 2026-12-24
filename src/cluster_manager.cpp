@@ -25,11 +25,6 @@
 
 #include "config_manager.h"
 #include "password_utils.h"
-#include "thread_pool.h"
-
-#ifdef SSHJUMP_USE_FOLLY
-#include <folly/executors/CPUThreadPoolExecutor.h>
-#endif
 
 namespace sshjump {
 

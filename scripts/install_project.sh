@@ -8,7 +8,6 @@ BUILD_TYPE="${BUILD_TYPE:-Release}"
 INSTALL_PREFIX="${INSTALL_PREFIX:-/usr/local}"
 BUILD_DIR="${BUILD_DIR:-${PROJECT_ROOT}/build}"
 PARALLEL_JOBS="${PARALLEL_JOBS:-$(nproc)}"
-ENABLE_FOLLY="${ENABLE_FOLLY:-OFF}"
 
 usage() {
     cat <<EOF
@@ -18,7 +17,6 @@ Options:
   --prefix PATH          Install prefix (default: /usr/local)
   --build-type TYPE      CMake build type (default: Release)
   --build-dir PATH       CMake build directory (default: ${PROJECT_ROOT}/build)
-  --enable-folly         Enable Folly support (default: OFF)
   -j, --parallel N       Number of parallel build jobs (default: "$(nproc)")
   -h, --help             Show this help message
 EOF
@@ -37,10 +35,6 @@ while [[ $# -gt 0 ]]; do
         --build-dir)
             BUILD_DIR="$2"
             shift 2
-            ;;
-        --enable-folly)
-            ENABLE_FOLLY=ON
-            shift
             ;;
         -j|--parallel)
             PARALLEL_JOBS="$2"
@@ -111,14 +105,9 @@ echo "[INFO] PROJECT_ROOT=${PROJECT_ROOT}"
 echo "[INFO] BUILD_TYPE=${BUILD_TYPE}"
 echo "[INFO] INSTALL_PREFIX=${INSTALL_PREFIX}"
 echo "[INFO] BUILD_DIR=${BUILD_DIR}"
-echo "[INFO] ENABLE_FOLLY=${ENABLE_FOLLY}"
 
-if [[ "${ENABLE_FOLLY}" == "ON" || "${ENABLE_FOLLY}" == "AUTO" ]]; then
-    echo "[INFO] Installing Folly and its dependencies..."
-    FOLLY_PREFIX="${INSTALL_PREFIX}" ENABLE_FOLLY="${ENABLE_FOLLY}" "${SCRIPT_DIR}/install_folly.sh"
-else
-    echo "[INFO] Folly disabled; skipping Folly installation"
-fi
+echo "[INFO] Installing Folly and its dependencies..."
+"${SCRIPT_DIR}/install_folly.sh" --prefix "${INSTALL_PREFIX}" --ensure-deps
 
 echo "[INFO] Installing project dependencies..."
 install_project_dependencies "${PKG_MANAGER}"
@@ -138,8 +127,7 @@ cmake -S "${PROJECT_ROOT}" -B "${BUILD_DIR}" \
   "${CMAKE_GENERATOR_FLAGS[@]}" \
   -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
   -DCMAKE_INSTALL_PREFIX="${INSTALL_PREFIX}" \
-  -DCMAKE_PREFIX_PATH="${INSTALL_PREFIX}" \
-  -DENABLE_FOLLY="${ENABLE_FOLLY}"
+  -DCMAKE_PREFIX_PATH="${INSTALL_PREFIX}"
 
 echo "[INFO] Building project..."
 cmake --build "${BUILD_DIR}" -j"${PARALLEL_JOBS}"

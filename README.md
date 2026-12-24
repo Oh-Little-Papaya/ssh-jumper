@@ -14,7 +14,7 @@ SSH Jump Server 是一个轻量级跳板机系统，包含服务端（`ssh_jump_
 
 ## 1) 安装与编译
 
-一键安装整个项目（自动安装 Folly、编译并安装二进制）：
+服务端和 Agent 均使用 Folly 线程池，节点注册表使用 `F14FastMap`。一键安装会自动安装 Folly、编译并安装二进制。
 
 ```bash
 git clone https://github.com/Oh-Little-Papaya/ssh-jumper.git
@@ -22,7 +22,8 @@ cd ssh-jumper
 ./scripts/install_project.sh
 ```
 
-说明：
+手动构建时，CMake 通过 Folly 包或 pkg-config 查找依赖，找不到时会停止配置。自定义安装目录可通过 `CMAKE_PREFIX_PATH` 指定。升级旧构建目录时可用 `cmake -S . -B build -UENABLE_FOLLY` 清除原开关。
+
 - 安装完成后可直接使用 `/usr/local/bin/ssh_jump_server` 与 `/usr/local/bin/ssh_jump_agent`。
 
 ## 2) 准备配置
@@ -90,12 +91,13 @@ admin=(ssh_jump_cluster_admin_tool --server jump.example.com --port 8888 \
 ## 4) 验证与运维
 
 ```bash
-cmake -S . -B build -DENABLE_FOLLY=OFF -DBUILD_TESTING=ON -DBUILD_BENCHMARKS=ON
+./scripts/install_folly.sh --ensure-deps
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DBUILD_BENCHMARKS=ON
 cmake --build build -j4
 ctest --test-dir build --output-on-failure
 ./build/ssh_jump_perf_bench --tasks 10000 --rounds 3
 ```
 
-每次提交自动对比标准线程池与 Folly 的 Release 性能，覆盖 10,000 个 SSH 菜单会话和 64 MiB 双向文件传输。查看 [CI 报告](https://github.com/Oh-Little-Papaya/ssh-jumper/actions/workflows/ci.yml)及[长时间稳定性测试](https://github.com/Oh-Little-Papaya/ssh-jumper/actions/workflows/soak.yml)。
+每次提交自动对比当前版本与第一父提交的 Folly Release 性能，覆盖 10,000 个 SSH 菜单会话和 64 MiB 双向文件传输。查看 [CI 报告](https://github.com/Oh-Little-Papaya/ssh-jumper/actions/workflows/ci.yml)及[长时间稳定性测试](https://github.com/Oh-Little-Papaya/ssh-jumper/actions/workflows/soak.yml)。
 
 详见[配置](docs/configuration.md)、[部署](docs/deployment.md)、[架构](docs/architecture.md)、[协议](docs/protocol.md)、[性能与回归测试](docs/performance.md)和 [Docker 测试环境](docker/README.md)。

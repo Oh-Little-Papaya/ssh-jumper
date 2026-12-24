@@ -1,11 +1,15 @@
-name: Prepare Release benchmarks
+name: Prepare build and test dependencies
 description: Install the common toolchain and Folly on a GitHub-hosted runner
+inputs:
+  cache-key:
+    description: Isolate compiler output by build configuration
+    default: perf
 runs:
   using: composite
   steps:
     - uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2
       with:
-        key: jammy-perf
+        key: jammy-${{ inputs.cache-key }}
         max-size: 500M
     - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
       with:

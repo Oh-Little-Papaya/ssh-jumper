@@ -46,10 +46,15 @@ sudo chmod 750 /var/log/ssh_jump/sessions
 
 ### 2. 编译安装
 
+使用动态库时，服务端和 Agent 的运行主机都需要安装与构建时匹配的 Folly 及依赖库。可在各主机使用同一版本的安装脚本，或直接使用项目 Docker 镜像。
+
 ```bash
 # 下载源码
 git clone <repository-url> /tmp/ssh_jump_build
 cd /tmp/ssh_jump_build
+
+# 为服务端和 Agent 安装 Folly 及其依赖
+./scripts/install_folly.sh --ensure-deps
 
 # 编译
 mkdir build && cd build
