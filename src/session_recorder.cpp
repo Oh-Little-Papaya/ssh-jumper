@@ -24,8 +24,7 @@ std::string sanitizePathComponent(const std::string& value) {
   std::string out;
   out.reserve(value.size());
   for (char ch : value) {
-    if (std::isalnum(static_cast<unsigned char>(ch)) || ch == '-' ||
-        ch == '_') {
+    if (std::isalnum(static_cast<unsigned char>(ch)) != 0 || ch == '-' || ch == '_') {
       out.push_back(ch);
     } else {
       out.push_back('_');
@@ -40,10 +39,8 @@ SessionRecorder::SessionRecorder() : recording_(false), recordedSize_(0) {}
 
 SessionRecorder::~SessionRecorder() { stopRecording(); }
 
-bool SessionRecorder::startRecording(const std::string& sessionPath,
-                                     const std::string& username,
-                                     const std::string& assetId,
-                                     const std::string& hostname) {
+bool SessionRecorder::startRecording(const std::string& sessionPath, const std::string& username,
+                                     const std::string& assetId, const std::string& hostname) {
   std::lock_guard<std::mutex> lock(mutex_);
 
   if (recording_) {
@@ -65,8 +62,8 @@ bool SessionRecorder::startRecording(const std::string& sessionPath,
   if (mkdir(userDir.c_str(), 0700) != 0 && errno != EEXIST) return false;
   const int dir = open(userDir.c_str(), O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_RDONLY);
   if (dir < 0) return false;
-  struct stat st{};
-  if (fstat(dir, &st) || st.st_uid != geteuid() || fchmod(dir, 0700)) {
+  struct stat st {};
+  if (fstat(dir, &st) != 0 || st.st_uid != geteuid() || fchmod(dir, 0700) != 0) {
     close(dir);
     return false;
   }
@@ -80,11 +77,12 @@ bool SessionRecorder::startRecording(const std::string& sessionPath,
 
   const std::string filename = std::string(timeStr) + "_" + assetId_ + "_" + sessionId_ + ".rec";
   recordFilePath_ = userDir + "/" + filename;
-  const int fd = openat(dir, filename.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+  const int fd =
+      openat(dir, filename.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
   close(dir);
   if (fd < 0) return false;
   recordFile_ = fdopen(fd, "wb");
-  if (!recordFile_) {
+  if (recordFile_ == nullptr) {
     close(fd);
     return false;
   }
@@ -93,32 +91,30 @@ bool SessionRecorder::startRecording(const std::string& sessionPath,
   recording_ = true;
   recordedSize_ = 0;
 
-  LOG_INFO("Session recording started: " + sessionId_ + " -> " +
-           recordFilePath_);
+  LOG_INFO("Session recording started: " + sessionId_ + " -> " + recordFilePath_);
   return true;
 }
 
 void SessionRecorder::stopRecording() {
   std::lock_guard<std::mutex> lock(mutex_);
 
-  if (!recordFile_) return;
+  if (recordFile_ == nullptr) return;
   recording_ = false;
-  if (std::fclose(recordFile_)) LOG_ERROR("Failed to close recording: " + sessionId_);
+  if (std::fclose(recordFile_) != 0) LOG_ERROR("Failed to close recording: " + sessionId_);
   recordFile_ = nullptr;
 
   LOG_INFO("Session recording stopped: " + sessionId_ +
            ", recorded: " + std::to_string(recordedSize_) + " bytes");
 }
 
-void SessionRecorder::record(Direction direction, const char* data,
-                             size_t len) {
-  if (!recording_ || !data || len == 0) {
+void SessionRecorder::record(Direction direction, const char* data, size_t len) {
+  if (!recording_ || data == nullptr || len == 0) {
     return;
   }
 
   std::lock_guard<std::mutex> lock(mutex_);
 
-  if (!recording_ || !recordFile_) {
+  if (!recording_ || recordFile_ == nullptr) {
     return;
   }
 
@@ -169,15 +165,11 @@ void SessionRecorder::writeHeader() {
 
   // Start timestamp (milliseconds since UNIX epoch, wall clock)
   auto epoch = startWallTime_.time_since_epoch();
-  uint64_t timestamp =
-      std::chrono::duration_cast<std::chrono::milliseconds>(epoch).count();
-  writeBytes(reinterpret_cast<const char*>(&timestamp),
-                    sizeof(timestamp));
-
+  uint64_t timestamp = std::chrono::duration_cast<std::chrono::milliseconds>(epoch).count();
+  writeBytes(reinterpret_cast<const char*>(&timestamp), sizeof(timestamp));
 }
 
-void SessionRecorder::writeRecord(Direction direction, const char* data,
-                                  size_t len) {
+void SessionRecorder::writeRecord(Direction direction, const char* data, size_t len) {
   // 记录格式:
   // Timestamp offset (4 bytes): milliseconds since recording start
   // Direction (1 byte): 0 = user input, 1 = server output
@@ -186,14 +178,11 @@ void SessionRecorder::writeRecord(Direction direction, const char* data,
 
   // 计算时间偏移
   auto now = std::chrono::steady_clock::now();
-  auto elapsed =
-      std::chrono::duration_cast<std::chrono::milliseconds>(now - startTime_)
-          .count();
+  auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - startTime_).count();
   uint32_t timestampOffset = static_cast<uint32_t>(elapsed);
 
   // 写入时间偏移
-  writeBytes(reinterpret_cast<const char*>(&timestampOffset),
-                    sizeof(timestampOffset));
+  writeBytes(reinterpret_cast<const char*>(&timestampOffset), sizeof(timestampOffset));
 
   // 写入方向
   uint8_t dir = static_cast<uint8_t>(direction);
@@ -206,9 +195,7 @@ void SessionRecorder::writeRecord(Direction direction, const char* data,
   // 写入数据
   writeBytes(data, len);
 
-  recordedSize_ +=
-      sizeof(timestampOffset) + sizeof(dir) + sizeof(dataLen) + len;
-
+  recordedSize_ += sizeof(timestampOffset) + sizeof(dir) + sizeof(dataLen) + len;
 }
 
 void SessionRecorder::writeBytes(const char* data, size_t size) {
@@ -216,7 +203,7 @@ void SessionRecorder::writeBytes(const char* data, size_t size) {
 }
 
 bool SessionRecorder::commitRecord() {
-  if (std::fflush(recordFile_) == 0 && !std::ferror(recordFile_)) return true;
+  if (std::fflush(recordFile_) == 0 && std::ferror(recordFile_) == 0) return true;
   LOG_ERROR("Failed to write recording: " + sessionId_);
   recording_ = false;
   std::fclose(recordFile_);

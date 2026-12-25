@@ -7,7 +7,20 @@
 - Debug、Release、ASan（含泄漏检查）、TSan 全部使用 Folly，各执行完整 CTest。任一组失败不会取消其他组。缺少核心测试、测试被跳过或测试失败都会使 CI 失败。
 - 每个版本和构建都有独立的 JUnit 报告及日志，在运行页面的 Artifacts 中保留 7 天。另有 `release-perf` 任务在同一台机器上串行测试两版 Folly Release 构建，汇总和原始指标保留 30 天。
 - Docker 在单独的临时运行器上运行 `docker/test.sh`，每次生成临时凭据，验证四个 Agent、权限、回拨、会话、节点管理和客户端交互。无需配置仓库密钥。容器入口通过 `stdbuf -oL` 按行输出服务端日志，测试会检查每个 Agent 的注册事件和目标节点的新回拨事件。
-- clang-format 和 clang-tidy 只报告问题，不阻断 CI。外部 NAT 环境仍需单独验证。
+- lint 使用 LLVM 14，格式错误、静态分析警告和工具执行错误都会使 CI 失败。即使格式检查失败，仍会运行静态分析。外部 NAT 环境仍需单独验证。
+
+### 本地复现 lint
+
+安装构建依赖、Ninja、clang-format-14 和 clang-tidy-14 后，在仓库根目录执行以下命令。格式检查覆盖自有 C++ 源文件和头文件，跳过随仓库分发的 Catch2。静态分析检查生产代码及其引用的项目头文件。
+
+```bash
+clang-format-14 --dry-run --Werror \
+  src/*.cpp src/*.h include/*.h tests/*.cpp tests/*.h tests/perf/*.cpp \
+  func_tests/*.cpp func_tests/*.h
+cmake -S . -B build-lint -G Ninja -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+clang-tidy-14 -p build-lint --warnings-as-errors='*' \
+  --header-filter="^$PWD/(src|include)/" src/*.cpp
+```
 
 ## 每次提交的 Release 对比
 

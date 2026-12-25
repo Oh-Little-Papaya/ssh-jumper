@@ -1,6 +1,7 @@
 /**
  * @file cluster_forward.cpp
- * @brief 集群转发共享实现（转发任务执行、socket 桥接、TCP 连接、AgentMessage 编解码、转发运行时选项）
+ * @brief 集群转发共享实现（转发任务执行、socket 桥接、TCP 连接、AgentMessage
+ * 编解码、转发运行时选项）
  */
 
 #include "cluster_manager.h"
@@ -43,8 +44,7 @@ int connectTcpWithTimeout(const std::string& host, int port, int timeoutMs) {
   hints.ai_socktype = SOCK_STREAM;
 
   const std::string service = std::to_string(port);
-  const int gaiRet =
-      getaddrinfo(host.c_str(), service.c_str(), &hints, &result);
+  const int gaiRet = getaddrinfo(host.c_str(), service.c_str(), &hints, &result);
   if (gaiRet != 0 || result == nullptr) {
     LOG_ERROR("Failed to resolve address " + host + ":" + service + " - " +
               std::string(gai_strerror(gaiRet)));
@@ -53,8 +53,7 @@ int connectTcpWithTimeout(const std::string& host, int port, int timeoutMs) {
 
   int sockFd = -1;
   for (auto* ai = result; ai != nullptr; ai = ai->ai_next) {
-    sockFd =
-        socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
+    sockFd = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
     if (sockFd < 0) {
       continue;
     }
@@ -72,7 +71,9 @@ int connectTcpWithTimeout(const std::string& host, int port, int timeoutMs) {
     }
 
     if (ret < 0) {
-      struct pollfd pfd{sockFd, POLLOUT, 0};
+      struct pollfd pfd {
+        sockFd, POLLOUT, 0
+      };
       ret = poll(&pfd, 1, timeoutMs);
       if (ret <= 0) {
         closeSocket(sockFd);
@@ -81,8 +82,7 @@ int connectTcpWithTimeout(const std::string& host, int port, int timeoutMs) {
 
       int error = 0;
       socklen_t len = sizeof(error);
-      if (getsockopt(sockFd, SOL_SOCKET, SO_ERROR, &error, &len) < 0 ||
-          error != 0) {
+      if (getsockopt(sockFd, SOL_SOCKET, SO_ERROR, &error, &len) < 0 || error != 0) {
         closeSocket(sockFd);
         continue;
       }
@@ -142,8 +142,8 @@ struct Relay {
         }
       }
       if (buf.begin != buf.end) {
-        auto n = send(fd[1 - i], buf.data + buf.begin, buf.end - buf.begin,
-                      MSG_NOSIGNAL | MSG_DONTWAIT);
+        auto n =
+            send(fd[1 - i], buf.data + buf.begin, buf.end - buf.begin, MSG_NOSIGNAL | MSG_DONTWAIT);
         if (n > 0) {
           buf.begin += n;
           last = Clock::now();
@@ -151,8 +151,11 @@ struct Relay {
           return false;
         }
       }
-      if (buf.begin == buf.end) mask[i] |= EPOLLIN;
-      else mask[1 - i] |= EPOLLOUT;
+      if (buf.begin == buf.end) {
+        mask[i] |= EPOLLIN;
+      } else {
+        mask[1 - i] |= EPOLLOUT;
+      }
     }
     io.watch(fd[0], mask[0]);
     io.watch(fd[1], mask[1]);
@@ -172,18 +175,19 @@ struct ForwardExecutor::Impl {
       : threads(n), capacity(cap), idle(seconds), queueMs(ms) {}
 };
 
-ForwardExecutor::ForwardExecutor(size_t n, int idle, size_t cap, int ms)
-    : impl_(std::make_unique<Impl>(n, idle, cap, ms)) {}
+ForwardExecutor::ForwardExecutor(size_t threads, int idleSeconds, size_t capacity, int queueMs)
+    : impl_(std::make_unique<Impl>(threads, idleSeconds, capacity, queueMs)) {}
 
 bool ForwardExecutor::start() {
   auto& s = *impl_;
-  if (s.pool || s.idle <= 0 || !s.threads || s.threads > 256 ||
-      !s.io.start(std::min<size_t>(4, s.threads), s.capacity, s.queueMs)) return false;
+  if (s.pool || s.idle <= 0 || s.threads == 0 || s.threads > 256 ||
+      !s.io.start(std::min<size_t>(4, s.threads), s.capacity, s.queueMs)) {
+    return false;
+  }
   s.pool = std::make_unique<ThreadPool>(s.threads, s.capacity);
   s.pool->start();
-  LOG_INFO("Agent forward threads=" + std::to_string(s.threads) +
-           " idle_seconds=" + std::to_string(s.idle) +
-           " queue_capacity=" + std::to_string(s.capacity) +
+  LOG_INFO("Agent forward threads=" + std::to_string(s.threads) + " idle_seconds=" +
+           std::to_string(s.idle) + " queue_capacity=" + std::to_string(s.capacity) +
            " queue_timeout_ms=" + std::to_string(s.queueMs));
   return true;
 }
@@ -236,17 +240,14 @@ std::vector<uint8_t> AgentMessage::serialize() const {
   return data;
 }
 
-bool AgentMessage::deserialize(const uint8_t* data, size_t len,
-                               AgentMessage& msg) {
+bool AgentMessage::deserialize(const uint8_t* data, size_t len, AgentMessage& msg) {
   if (len < 9) {
     return false;
   }
 
   // Magic
-  msg.magic = (static_cast<uint32_t>(data[0]) << 24) |
-              (static_cast<uint32_t>(data[1]) << 16) |
-              (static_cast<uint32_t>(data[2]) << 8) |
-              static_cast<uint32_t>(data[3]);
+  msg.magic = (static_cast<uint32_t>(data[0]) << 24) | (static_cast<uint32_t>(data[1]) << 16) |
+              (static_cast<uint32_t>(data[2]) << 8) | static_cast<uint32_t>(data[3]);
   if (msg.magic != MAGIC_NUMBER) {
     return false;
   }
@@ -255,10 +256,8 @@ bool AgentMessage::deserialize(const uint8_t* data, size_t len,
   msg.type = static_cast<AgentMessageType>(data[4]);
 
   // Length
-  msg.length = (static_cast<uint32_t>(data[5]) << 24) |
-               (static_cast<uint32_t>(data[6]) << 16) |
-               (static_cast<uint32_t>(data[7]) << 8) |
-               static_cast<uint32_t>(data[8]);
+  msg.length = (static_cast<uint32_t>(data[5]) << 24) | (static_cast<uint32_t>(data[6]) << 16) |
+               (static_cast<uint32_t>(data[7]) << 8) | static_cast<uint32_t>(data[8]);
 
   if (len < 9 + msg.length) {
     return false;
@@ -270,8 +269,7 @@ bool AgentMessage::deserialize(const uint8_t* data, size_t len,
   return true;
 }
 
-AgentMessage AgentMessage::create(AgentMessageType type,
-                                  const std::string& payload) {
+AgentMessage AgentMessage::create(AgentMessageType type, const std::string& payload) {
   AgentMessage msg;
   msg.magic = MAGIC_NUMBER;
   msg.type = type;
@@ -298,10 +296,8 @@ void ClusterManager::setForwardRuntimeOptions(int forwardTaskThreads,
   forwardTaskThreads_ = forwardTaskThreads;
   bridgeIdleTimeoutSeconds_ = bridgeIdleTimeoutSeconds;
 
-  LOG_INFO("Forward runtime options updated: threads=" +
-           std::to_string(forwardTaskThreads_) +
-           ", bridgeIdleTimeoutSeconds=" +
-           std::to_string(bridgeIdleTimeoutSeconds_));
+  LOG_INFO("Forward runtime options updated: threads=" + std::to_string(forwardTaskThreads_) +
+           ", bridgeIdleTimeoutSeconds=" + std::to_string(bridgeIdleTimeoutSeconds_));
 }
 
 std::tuple<int, int> ClusterManager::getForwardRuntimeOptions() const {

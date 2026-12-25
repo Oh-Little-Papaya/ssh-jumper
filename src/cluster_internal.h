@@ -57,15 +57,13 @@ inline std::string generateRandomHexToken(size_t numBytes) {
   return bytesToHex(bytes.data(), bytes.size());
 }
 
-inline bool sendAllWithTimeout(int fd, const uint8_t* data, size_t len,
-                               int timeoutMs) {
+inline bool sendAllWithTimeout(int fd, const uint8_t* data, size_t len, int timeoutMs) {
   if (fd < 0 || data == nullptr) {
     return false;
   }
 
   size_t totalSent = 0;
-  const auto deadline =
-      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
 
   while (totalSent < len) {
     const ssize_t n = send(fd, data + totalSent, len - totalSent, MSG_NOSIGNAL);
@@ -85,9 +83,10 @@ inline bool sendAllWithTimeout(int fd, const uint8_t* data, size_t len,
       }
 
       const int waitMs = static_cast<int>(
-          std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
-              .count());
-      struct pollfd pfd{fd, POLLOUT, 0};
+          std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+      struct pollfd pfd {
+        fd, POLLOUT, 0
+      };
       const int ret = poll(&pfd, 1, waitMs);
       if (ret <= 0) {
         return false;
@@ -108,15 +107,13 @@ inline bool validateTimestampWindow(int64_t timestampSeconds) {
 
   const auto now = std::chrono::system_clock::now();
   const int64_t nowSeconds =
-      std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch())
-          .count();
+      std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count();
   return timestampSeconds >= (nowSeconds - kSecureMessageClockSkewSeconds) &&
          timestampSeconds <= (nowSeconds + kSecureMessageClockSkewSeconds);
 }
 
 inline bool validateAndRememberNonce(
-    std::unordered_map<std::string, std::chrono::steady_clock::time_point>&
-        nonceCache,
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point>& nonceCache,
     const std::string& cacheKey, int ttlSeconds) {
   const std::string trimmedKey = trimString(cacheKey);
   if (trimmedKey.empty()) {
@@ -145,7 +142,6 @@ inline bool validateAndRememberNonce(
 
 // 转发共享函数（定义于 cluster_forward.cpp）
 int connectTcpWithTimeout(const std::string& host, int port, int timeoutMs);
-
 
 }  // namespace sshjump
 

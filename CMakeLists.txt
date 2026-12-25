@@ -65,12 +65,12 @@ option(BUILD_BENCHMARKS "Build performance benchmarks" OFF)
 
 # Configure clang-tidy before any targets are created.
 if(ENABLE_CLANG_TIDY)
-    find_program(CLANG_TIDY_EXE clang-tidy)
+    find_program(CLANG_TIDY_EXE NAMES clang-tidy-14 clang-tidy)
     if(CLANG_TIDY_EXE)
         set(CMAKE_CXX_CLANG_TIDY "${CLANG_TIDY_EXE}" "-warnings-as-errors=*")
         message(STATUS "clang-tidy enabled: ${CLANG_TIDY_EXE}")
     else()
-        message(STATUS "clang-tidy requested but not found; skipping")
+        message(FATAL_ERROR "ENABLE_CLANG_TIDY requires clang-tidy")
     endif()
 endif()
 
