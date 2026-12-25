@@ -115,10 +115,9 @@ bool AssetManager::initialize(std::shared_ptr<ClusterManager> clusterManager) {
   syncFromCluster();
 
   // 启动定时刷新 (每 5 秒，便于快速同步 Agent 变化)
-  refreshTimer_->start();
   refreshTimer_->scheduleRepeat(std::chrono::seconds(5), [this]() { this->refreshAssets(); });
-
   LOG_INFO("AssetManager initialized with " + std::to_string(assets_.size()) + " assets");
+  refreshTimer_->start();
   return true;
 }
 

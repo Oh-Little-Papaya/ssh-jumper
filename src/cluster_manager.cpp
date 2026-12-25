@@ -1331,8 +1331,8 @@ bool ClusterManager::start() {
 
   // 启动定时器检查心跳
   timerThread_ = std::make_unique<TimerThread>();
-  timerThread_->start();
   timerThread_->scheduleRepeat(std::chrono::seconds(30), [this]() { this->checkAgentHealth(); });
+  timerThread_->start();
 
   LOG_INFO("ClusterManager started");
   return true;

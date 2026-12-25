@@ -1108,9 +1108,9 @@ int main(int argc, char* argv[]) {
 
   // 定时采集运行指标。会话截止时间由所属 I/O 线程执行。
   TimerThread cleanupTimer;
-  cleanupTimer.start();
   cleanupTimer.scheduleRepeat(std::chrono::seconds(30),
                               [&sshServer]() { sshServer->reportMetrics(); });
+  cleanupTimer.start();
 
   // 主事件循环
 
