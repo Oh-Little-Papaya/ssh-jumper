@@ -173,13 +173,6 @@ class SSHServer : public NonCopyable {
   // libssh bind
   ssh_bind sshbind_;
 
-  // 监听地址和端口
-  std::string listenAddr_;
-  int port_;
-
-  // 主机密钥路径
-  std::string hostKeyPath_;
-
   // 事件循环
   std::shared_ptr<IEventLoop> eventLoop_;
 

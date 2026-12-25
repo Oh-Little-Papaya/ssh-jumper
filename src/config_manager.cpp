@@ -5,6 +5,7 @@
 
 #include "config_manager.h"
 #include "password_utils.h"
+#include <charconv>
 #include <cstdio>
 #include <filesystem>
 #include <openssl/evp.h>
@@ -617,9 +618,12 @@ bool ConfigManager::verifyPbkdf2Password(const std::string& password,
   }
 
   constexpr int kMaxPbkdf2Iterations = 500000;
-  const int iterations = safeStringToInt(parts[1], -1);
-  if (iterations <= 0 || iterations > kMaxPbkdf2Iterations) {
-    LOG_ERROR("Invalid or excessive PBKDF2 iteration count: " + std::to_string(iterations));
+  int iterations = 0;
+  const auto* end = parts[1].data() + parts[1].size();
+  const auto parsed = std::from_chars(parts[1].data(), end, iterations);
+  if (parsed.ec != std::errc{} || parsed.ptr != end || iterations <= 0 ||
+      iterations > kMaxPbkdf2Iterations) {
+    LOG_ERROR("Invalid or excessive PBKDF2 iteration count");
     return false;
   }
   std::vector<uint8_t> salt;

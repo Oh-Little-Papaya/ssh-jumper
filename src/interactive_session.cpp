@@ -306,7 +306,9 @@ bool InteractiveSession::flush() {
   auto* const session = ssh_channel_get_session(user_.channel());
   const int rc = ssh_blocking_flush(session, 0);
   if (rc == SSH_ERROR) return false;
-  int n = rc == SSH_AGAIN ? 0 : ssh_channel_write(user_.channel(), output_.data(), output_.size());
+  int n = rc == SSH_AGAIN ? 0
+                          : ssh_channel_write(user_.channel(), output_.data(),
+                                              detail::channelWriteSize(output_.size()));
   if (n < 0 && n != SSH_AGAIN) return false;
   if (n > 0) {
     output_.erase(0, n);
@@ -627,8 +629,9 @@ bool InteractiveSession::relay(Interest& io, bool& wantRead) {
     if (!t.pending.empty()) {
       int rc = ssh_blocking_flush(t.session, 0);
       if (rc == SSH_ERROR) return false;
-      int n =
-          rc == SSH_AGAIN ? 0 : ssh_channel_write(t.channel, t.pending.data(), t.pending.size());
+      int n = rc == SSH_AGAIN ? 0
+                              : ssh_channel_write(t.channel, t.pending.data(),
+                                                  detail::channelWriteSize(t.pending.size()));
       if (n == SSH_ERROR) return false;
       if (n > 0) {
         t.pending.erase(0, n);

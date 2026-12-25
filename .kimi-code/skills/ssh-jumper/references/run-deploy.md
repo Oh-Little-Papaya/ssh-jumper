@@ -24,7 +24,7 @@ ssh_jump_cluster_admin_tool --server jump.example.com --port 8888 \
   --admin-token-file /etc/ssh_jump/admin_token --tls-ca /etc/ssh_jump/ca.pem --approve-session ops web-01
 ```
 
-- PBKDF2 密码记录须有四个非空字段，盐值和摘要使用偶数位十六进制字符串。多余分隔符会导致密码验证失败。
+- PBKDF2 密码记录须有四个非空字段，迭代次数限十进制数字（1 至 500000，不带符号或空格），盐值和摘要使用偶数位十六进制字符串。多余分隔符会导致密码验证失败。
 - `target_user` 可覆盖默认目标账户。`must_change` 需通过交互式 PTY 改密后重新登录。`max_sessions` 默认为 10，审批有效五分钟、一次尝试。
 - `--ssh-io-threads` 默认为 4，`--ssh-idle-seconds` 为 300。Server 和 Agent 分别读取 `--forward-task-threads`、`--queue-capacity` 和 `--queue-timeout-ms`。Agent 的 `--bridge-idle-timeout-seconds` 为 300。
 - `--recording off|optional|required` 默认 optional。原始输入需要 `--record-input`。录制目录由 `--session-path` 指定。用户目录 0700，文件 0600。

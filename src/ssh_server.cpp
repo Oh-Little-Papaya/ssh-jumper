@@ -580,15 +580,12 @@ void SSHServer::reportMetrics() {
   LOG_INFO(out.str());
 }
 
-SSHServer::SSHServer() : sshbind_(nullptr), port_(DEFAULT_SSH_PORT), running_(false) {}
+SSHServer::SSHServer() : sshbind_(nullptr), running_(false) {}
 
 SSHServer::~SSHServer() { stop(); }
 
 bool SSHServer::initialize(const std::string& listenAddr, int port, const std::string& hostKeyPath,
                            std::shared_ptr<IEventLoop> eventLoop) {
-  listenAddr_ = listenAddr;
-  port_ = port;
-  hostKeyPath_ = hostKeyPath;
   eventLoop_ = std::move(eventLoop);
 
   // 创建 ssh_bind

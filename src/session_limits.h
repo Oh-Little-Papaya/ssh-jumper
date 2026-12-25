@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 
 namespace sshjump::detail {
 
@@ -9,6 +10,11 @@ constexpr std::size_t kMaxSessionOutput = std::size_t{128} * 1024;
 
 constexpr bool canAppendOutput(std::size_t queued, std::size_t incoming) {
   return queued <= kMaxSessionOutput && incoming <= kMaxSessionOutput - queued;
+}
+
+// libssh accepts uint32_t lengths. Both write paths retain any unwritten suffix.
+constexpr std::uint32_t channelWriteSize(std::size_t pending) {
+  return static_cast<std::uint32_t>(std::min(pending, kMaxSessionOutput));
 }
 
 struct AssetPage {

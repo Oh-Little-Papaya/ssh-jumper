@@ -45,6 +45,9 @@ std::string bytesToHex(const uint8_t* data, size_t len) {
 
   static constexpr char kHex[] = "0123456789abcdef";
   std::string out;
+  if (len > out.max_size() / 2) {
+    return "";
+  }
   out.resize(len * 2);
 
   for (size_t i = 0; i < len; ++i) {
@@ -116,7 +119,9 @@ bool encryptWithTokenAesGcm(const std::string& plaintext, const std::string& tok
   ivHex.clear();
   ciphertextHex.clear();
   tagHex.clear();
-  if (!security::fitsOpenSslInt(plaintext.size())) {
+  // GCM produces one ciphertext byte per input byte, encoded as two hex digits.
+  if (!security::fitsOpenSslInt(plaintext.size()) ||
+      plaintext.size() > ciphertextHex.max_size() / 2) {
     return false;
   }
 

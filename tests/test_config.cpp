@@ -766,6 +766,20 @@ TEST(config_pbkdf2_strict_fields, "配置管理") {
   };
   ASSERT_TRUE(verify(valid));
   ASSERT_FALSE(config.verifyUserPassword("test", "abc"));
+  // Use matching digests so a rejection cannot be explained by a password mismatch.
+  for (const int count : {1, 500000, 500001}) {
+    const unsigned char salt[] = {0x01, 0x02};
+    unsigned char digest[security::kPbkdf2HashLength] = {};
+    ASSERT_EQ(1, PKCS5_PBKDF2_HMAC(password.data(), static_cast<int>(password.size()), salt,
+                                   sizeof(salt), count, EVP_sha512(), sizeof(digest), digest));
+    const auto hash =
+        "PBKDF2$" + std::to_string(count) + "$0102$" + security::bytesToHex(digest, sizeof(digest));
+    ASSERT_EQ(count <= 500000, verify(hash));
+  }
+  const auto suffix = valid.substr(saltStart - 1);
+  for (const auto* count : {"0", "-1", "2147483648", "100000x", "+100000", " 100000", "100000 "}) {
+    ASSERT_FALSE(verify(std::string("PBKDF2$") + count + suffix));
+  }
   ASSERT_FALSE(verify(valid + "$"));
   ASSERT_FALSE(verify(std::string(valid).insert(saltStart, "$")));
   ASSERT_FALSE(verify(std::string(valid).replace(saltStart, 2, "gg")));

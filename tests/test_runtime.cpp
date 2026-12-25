@@ -261,6 +261,12 @@ TEST(session_output_boundary, "SSH") {
   ASSERT_FALSE(canAppendOutput(limit, 1));
   ASSERT_FALSE(canAppendOutput(limit + 1, 0));
   ASSERT_FALSE(canAppendOutput(1, std::numeric_limits<size_t>::max()));
+  using sshjump::detail::channelWriteSize;
+  ASSERT_EQ(0U, channelWriteSize(0));
+  ASSERT_EQ(limit - 1, channelWriteSize(limit - 1));
+  ASSERT_EQ(limit, channelWriteSize(limit));
+  ASSERT_EQ(limit, channelWriteSize(limit + 1));
+  ASSERT_EQ(limit, channelWriteSize(std::numeric_limits<size_t>::max()));
   return true;
 }
 

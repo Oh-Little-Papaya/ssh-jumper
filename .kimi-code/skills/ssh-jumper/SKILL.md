@@ -18,7 +18,7 @@ cmake --build build -j$(nproc)
 ctest --test-dir build --output-on-failure   # 单元 + 功能 + SSH 会话测试
 ```
 
-- CI 强制执行 clang-format-14 和 clang-tidy-14，复现命令见 `docs/performance.md`。
+- CI 强制执行 clang-format-14 和 clang-tidy-14，各提交的 lint 日志保留 7 天，复现命令见 `docs/performance.md`。
 - 依赖:libssh>=0.10(系统包优先,否则 FetchContent 0.11.4 + BN_CTX 泄漏补丁)、OpenSSL 优先 3.0(1.1.1 回退有 EOL 告警)、nlohmann/json、Folly 必需
 - 默认构建类型 RelWithDebInfo;CMake >= 3.16;加固 flags(stack-protector/PIE/relro/FORTIFY)仅作用于自有 target
 

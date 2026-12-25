@@ -154,15 +154,31 @@ jobs:
           clang-tidy-14 --version
 
       - name: clang-format check
+        shell: bash
         run: |
+          set -o pipefail
           clang-format-14 --dry-run --Werror \
             src/*.cpp src/*.h include/*.h tests/*.cpp tests/*.h tests/perf/*.cpp \
-            func_tests/*.cpp func_tests/*.h
+            func_tests/*.cpp func_tests/*.h 2>&1 | tee clang-format.log
 
       - name: clang-tidy check
+        shell: bash
         # Report both sets of findings even when formatting failed.
         if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: |
-          cmake -S . -B build-lint -G Ninja -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+          set -o pipefail
+          cmake -S . -B build-lint -G Ninja -DCMAKE_EXPORT_COMPILE_COMMANDS=ON 2>&1 | tee configure-lint.log
           clang-tidy-14 -p build-lint --warnings-as-errors='*' \
-            --header-filter="^$PWD/(src|include)/" src/*.cpp
+            --header-filter="^$PWD/(src|include)/" src/*.cpp 2>&1 | tee clang-tidy.log
+
+      - name: Publish lint diagnostics
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: ${{ inputs.revision }}-lint-${{ github.run_attempt }}
+          path: |
+            clang-format.log
+            configure-lint.log
+            clang-tidy.log
+          retention-days: 7
+          if-no-files-found: error

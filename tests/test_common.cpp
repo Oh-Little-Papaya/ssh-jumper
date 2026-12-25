@@ -501,6 +501,14 @@ TEST(openssl_length_bounds, "OpenSSL") {
   return true;
 }
 
+TEST(hex_length_bounds, "OpenSSL") {
+  const uint8_t byte = 0xff;
+  ASSERT_EQ("ff", bytesToHex(&byte, 1));
+  ASSERT_TRUE(bytesToHex(&byte, std::string{}.max_size() / 2 + 1).empty());
+  ASSERT_TRUE(bytesToHex(&byte, std::numeric_limits<size_t>::max()).empty());
+  return true;
+}
+
 TEST(gcm_binary_lengths_and_failure_cleanup, "OpenSSL") {
   const std::string payload("prefix\0suffix", 13);
   const std::string token = generateUUID();
