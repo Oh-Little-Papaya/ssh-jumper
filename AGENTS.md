@@ -47,12 +47,7 @@ ctest --test-dir build --output-on-failure
 
 ## 代码规范
 
-- 使用 `.clang-format` 进行格式化（如本地有 clang-format）。
-- 提交前建议运行 `.clang-tidy` 检查：
-  ```bash
-  cmake -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON ...
-  clang-tidy -p build src/*.cpp
-  ```
+- 提交前按 [本地复现 lint](docs/performance.md#本地复现-lint) 运行 clang-format-14 和 clang-tidy-14。任一检查失败都会阻断 CI。
 - 保持最小改动；安全相关改动需同步更新文档与测试。
 - **Skill 同步**：任何构建命令、CLI 参数、协议、架构、部署或测试流程的变化，除更新 `docs/` 外，还需同步更新项目 skill `.kimi-code/skills/ssh-jumper/`（`SKILL.md` 及 `references/` 下对应文件），保持速查信息与实现一致。
 

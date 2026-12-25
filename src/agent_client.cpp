@@ -42,8 +42,7 @@ bool decryptSecurePayload(const std::string& payload, const std::string& token,
     return false;
   }
 
-  if (!wire.is_object() || !wire.contains("secure") ||
-      !wire["secure"].is_object()) {
+  if (!wire.is_object() || !wire.contains("secure") || !wire["secure"].is_object()) {
     return false;
   }
 
@@ -51,8 +50,7 @@ bool decryptSecurePayload(const std::string& payload, const std::string& token,
   return decryptWithTokenAesGcm(trimString(secure.value("salt", "")),
                                 trimString(secure.value("iv", "")),
                                 trimString(secure.value("ciphertext", "")),
-                                trimString(secure.value("tag", "")), token,
-                                plaintext);
+                                trimString(secure.value("tag", "")), token, plaintext);
 }
 
 bool sendFramedJson(int fd, const nlohmann::json& frame, int timeoutMs) {
@@ -66,13 +64,11 @@ bool sendFramedJson(int fd, const nlohmann::json& frame, int timeoutMs) {
   }
 
   const uint32_t len = htonl(static_cast<uint32_t>(payload.size()));
-  if (!sendAllWithTimeout(fd, reinterpret_cast<const uint8_t*>(&len),
-                          sizeof(len), timeoutMs)) {
+  if (!sendAllWithTimeout(fd, reinterpret_cast<const uint8_t*>(&len), sizeof(len), timeoutMs)) {
     return false;
   }
-  return sendAllWithTimeout(
-      fd, reinterpret_cast<const uint8_t*>(payload.data()), payload.size(),
-      timeoutMs);
+  return sendAllWithTimeout(fd, reinterpret_cast<const uint8_t*>(payload.data()), payload.size(),
+                            timeoutMs);
 }
 
 }  // namespace
@@ -99,11 +95,9 @@ void ClusterAgentClient::setTlsOptions(bool useTls, const std::string& caFile,
   tlsClientKeyFile_ = clientKeyFile;
 }
 
-bool ClusterAgentClient::initialize(const std::string& serverAddr,
-                                    int serverPort, const std::string& agentId,
-                                    const std::string& authToken,
-                                    const std::string& hostname,
-                                    const std::string& localIp) {
+bool ClusterAgentClient::initialize(const std::string& serverAddr, int serverPort,
+                                    const std::string& agentId, const std::string& authToken,
+                                    const std::string& hostname, const std::string& localIp) {
   serverAddr_ = serverAddr;
   serverPort_ = serverPort;
   agentId_ = agentId;
@@ -114,8 +108,7 @@ bool ClusterAgentClient::initialize(const std::string& serverAddr,
   return true;
 }
 
-bool ClusterAgentClient::registerToCluster(
-    const std::vector<ServiceInfo>& services) {
+bool ClusterAgentClient::registerToCluster(const std::vector<ServiceInfo>& services) {
   // 主线程完成首次注册后，仅 workerLoop 负责重连。
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   services_ = services;
@@ -170,8 +163,8 @@ bool ClusterAgentClient::registerToCluster(
   std::string ivHex;
   std::string ciphertextHex;
   std::string tagHex;
-  if (!encryptWithTokenAesGcm(registerReq.dump(), authToken_, saltHex, ivHex,
-                              ciphertextHex, tagHex)) {
+  if (!encryptWithTokenAesGcm(registerReq.dump(), authToken_, saltHex, ivHex, ciphertextHex,
+                              tagHex)) {
     LOG_ERROR("Failed to encrypt register payload");
     return false;
   }
@@ -198,11 +191,9 @@ bool ClusterAgentClient::registerToCluster(
     return false;
   }
 
-  if (response.type != AgentMessageType::RESPONSE ||
-      response.payload.empty()) {
+  if (response.type != AgentMessageType::RESPONSE || response.payload.empty()) {
     const std::string detail =
-        response.payload.empty() ? std::string("malformed response")
-                                 : response.payload;
+        response.payload.empty() ? std::string("malformed response") : response.payload;
     LOG_ERROR("Register rejected by cluster: " + detail);
     disconnect();
     return false;
@@ -217,8 +208,7 @@ bool ClusterAgentClient::registerToCluster(
 
   if (responsePayload.rfind("OK:", 0) != 0) {
     const std::string detail =
-        responsePayload.empty() ? std::string("malformed response")
-                                : responsePayload;
+        responsePayload.empty() ? std::string("malformed response") : responsePayload;
     LOG_ERROR("Register rejected by cluster: " + detail);
     disconnect();
     return false;
@@ -249,8 +239,7 @@ void ClusterAgentClient::stop() {
   disconnect();
 }
 
-bool ClusterAgentClient::validateAndRememberServerNonce(const std::string& nonce,
-                                                        int ttlSeconds) {
+bool ClusterAgentClient::validateAndRememberServerNonce(const std::string& nonce, int ttlSeconds) {
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   return validateAndRememberNonce(serverNonces_, nonce, ttlSeconds);
 }
@@ -311,14 +300,13 @@ void ClusterAgentClient::workerLoop() {
         LOG_INFO("Agent heartbeat OK (" + std::to_string(heartbeatCount) + ")");
       }
 
-      nextHeartbeat =
-          now + std::chrono::seconds(std::max(1, heartbeatInterval_));
+      nextHeartbeat = now + std::chrono::seconds(std::max(1, heartbeatInterval_));
     }
 
     // 轮询控制连接，接收服务端命令
     const auto nowForWait = std::chrono::steady_clock::now();
-    auto waitDuration = std::chrono::duration_cast<std::chrono::milliseconds>(
-        nextHeartbeat - nowForWait);
+    auto waitDuration =
+        std::chrono::duration_cast<std::chrono::milliseconds>(nextHeartbeat - nowForWait);
     if (waitDuration < std::chrono::milliseconds(50)) {
       waitDuration = std::chrono::milliseconds(50);
     } else if (waitDuration > std::chrono::milliseconds(500)) {
@@ -347,8 +335,7 @@ void ClusterAgentClient::workerLoop() {
       if (errno == EINTR) {
         continue;
       }
-      LOG_ERROR("Poll error on control connection: " +
-                std::string(strerror(errno)));
+      LOG_ERROR("Poll error on control connection: " + std::string(strerror(errno)));
       disconnect();
       continue;
     }
@@ -387,8 +374,7 @@ void ClusterAgentClient::handleServerMessage(const AgentMessage& msg) {
       handleForwardRequest(decrypted);
       break;
     }
-    case AgentMessageType::RESPONSE:
-    {
+    case AgentMessageType::RESPONSE: {
       std::string responsePayload;
       if (!decryptSecurePayload(msg.payload, authToken_, responsePayload)) {
         LOG_WARN("Invalid secure server response");
@@ -432,16 +418,14 @@ void ClusterAgentClient::handleForwardRequest(const std::string& payload) {
   if (targetHost.empty()) {
     targetHost = "127.0.0.1";
   }
-  const std::string connectBackHost =
-      trimString(req.value("connectBackHost", ""));
+  const std::string connectBackHost = trimString(req.value("connectBackHost", ""));
   const int targetPort = req.value("targetPort", 22);
   const int connectBackPort = req.value("connectBackPort", 0);
   const std::string callbackToken = trimString(req.value("callbackToken", ""));
   const int64_t requestTs = req.value("ts", static_cast<int64_t>(0));
   const std::string nonce = trimString(req.value("nonce", ""));
 
-  if (targetPort <= 0 || targetPort > 65535 || connectBackPort <= 0 ||
-      connectBackPort > 65535) {
+  if (targetPort <= 0 || targetPort > 65535 || connectBackPort <= 0 || connectBackPort > 65535) {
     LOG_WARN("Invalid forward request payload: " + payload);
     return;
   }
@@ -462,57 +446,50 @@ void ClusterAgentClient::handleForwardRequest(const std::string& payload) {
   }
 
   if (!isLoopbackTargetHost(targetHost)) {
-    LOG_WARN("Invalid forward request payload: non-loopback targetHost " +
-             targetHost);
+    LOG_WARN("Invalid forward request payload: non-loopback targetHost " + targetHost);
     return;
   }
 
-  const std::string requestLabel =
-      requestId.empty() ? generateUUID() : requestId;
-  const std::string callbackHost =
-      connectBackHost.empty() ? serverAddr_ : connectBackHost;
+  const std::string requestLabel = requestId.empty() ? generateUUID() : requestId;
+  const std::string callbackHost = connectBackHost.empty() ? serverAddr_ : connectBackHost;
 
-  if (!forward_->submit([executor = forward_.get(), requestLabel, callbackHost, connectBackPort, targetHost,
-                     targetPort, callbackToken]() {
-    int targetFd =
-        connectTcpWithTimeout(targetHost, targetPort, kConnectTimeoutMs);
-    if (targetFd < 0) {
-      LOG_ERROR("Forward request " + requestLabel +
-                " failed: cannot connect target " + targetHost + ":" +
-                std::to_string(targetPort));
-      return;
-    }
+  if (!forward_->submit([executor = forward_.get(), requestLabel, callbackHost, connectBackPort,
+                         targetHost, targetPort, callbackToken]() {
+        int targetFd = connectTcpWithTimeout(targetHost, targetPort, kConnectTimeoutMs);
+        if (targetFd < 0) {
+          LOG_ERROR("Forward request " + requestLabel + " failed: cannot connect target " +
+                    targetHost + ":" + std::to_string(targetPort));
+          return;
+        }
 
-    int tunnelFd =
-        connectTcpWithTimeout(callbackHost, connectBackPort, kConnectTimeoutMs);
-    if (tunnelFd < 0) {
-      LOG_ERROR("Forward request " + requestLabel +
-                " failed: cannot connect back to server " + callbackHost + ":" +
-                std::to_string(connectBackPort));
-      closeSocket(targetFd);
-      return;
-    }
+        int tunnelFd = connectTcpWithTimeout(callbackHost, connectBackPort, kConnectTimeoutMs);
+        if (tunnelFd < 0) {
+          LOG_ERROR("Forward request " + requestLabel + " failed: cannot connect back to server " +
+                    callbackHost + ":" + std::to_string(connectBackPort));
+          closeSocket(targetFd);
+          return;
+        }
 
-    nlohmann::json callbackAuth;
-    callbackAuth["requestId"] = requestLabel;
-    callbackAuth["callbackToken"] = callbackToken;
-    if (!sendFramedJson(tunnelFd, callbackAuth, kCallbackAuthTimeoutMs)) {
-      LOG_ERROR("Forward request " + requestLabel +
-                " failed: cannot send callback auth frame");
-      closeSocket(tunnelFd);
-      closeSocket(targetFd);
-      return;
-    }
+        nlohmann::json callbackAuth;
+        callbackAuth["requestId"] = requestLabel;
+        callbackAuth["callbackToken"] = callbackToken;
+        if (!sendFramedJson(tunnelFd, callbackAuth, kCallbackAuthTimeoutMs)) {
+          LOG_ERROR("Forward request " + requestLabel + " failed: cannot send callback auth frame");
+          closeSocket(tunnelFd);
+          closeSocket(targetFd);
+          return;
+        }
 
-    setTcpNoDelay(targetFd);
-    setTcpNoDelay(tunnelFd);
-    LOG_INFO("Forward request " + requestLabel + " established: server " +
-             callbackHost + ":" + std::to_string(connectBackPort) +
-             " <-> target " + targetHost + ":" + std::to_string(targetPort));
+        setTcpNoDelay(targetFd);
+        setTcpNoDelay(tunnelFd);
+        LOG_INFO("Forward request " + requestLabel + " established: server " + callbackHost + ":" +
+                 std::to_string(connectBackPort) + " <-> target " + targetHost + ":" +
+                 std::to_string(targetPort));
 
-    if (!executor->bridge(tunnelFd, targetFd))
-      LOG_WARN("Relay admission failed: " + requestLabel);
-  })) {
+        if (!executor->bridge(tunnelFd, targetFd)) {
+          LOG_WARN("Relay admission failed: " + requestLabel);
+        }
+      })) {
     LOG_WARN("Forward queue full: " + requestLabel);
   }
 }
@@ -533,8 +510,7 @@ bool ClusterAgentClient::connectToServer() {
 
   sockFd_ = connectTcpWithTimeout(serverAddr_, serverPort_, kConnectTimeoutMs);
   if (sockFd_ < 0) {
-    LOG_ERROR("Failed to connect to server: " + serverAddr_ + ":" +
-              std::to_string(serverPort_));
+    LOG_ERROR("Failed to connect to server: " + serverAddr_ + ":" + std::to_string(serverPort_));
     return false;
   }
 
@@ -544,8 +520,7 @@ bool ClusterAgentClient::connectToServer() {
     // TLS 使用非阻塞 fd，配合 poll 完成握手与后续读写
     setNonBlocking(sockFd_);
 
-    auto ctx = createClientTlsContext(tlsCaFile_, tlsClientCertFile_,
-                                      tlsClientKeyFile_);
+    auto ctx = createClientTlsContext(tlsCaFile_, tlsClientCertFile_, tlsClientKeyFile_);
     if (!ctx) {
       LOG_ERROR("Failed to create TLS context for cluster connection");
       closeSocket(sockFd_);
@@ -581,8 +556,7 @@ bool ClusterAgentClient::connectToServer() {
   }
 
   connected_ = true;
-  LOG_INFO("Connected to server: " + serverAddr_ + ":" +
-           std::to_string(serverPort_) +
+  LOG_INFO("Connected to server: " + serverAddr_ + ":" + std::to_string(serverPort_) +
            (useTls_ ? " (TLS)" : " (plaintext)"));
   return true;
 }
@@ -603,8 +577,7 @@ bool ClusterAgentClient::sendMessage(const AgentMessage& msg) {
   auto data = msg.serialize();
 
   if (tls_) {
-    if (!tls_->writeAll(data.data(), static_cast<int>(data.size()),
-                        kSendTimeoutMs)) {
+    if (!tls_->writeAll(data.data(), static_cast<int>(data.size()), kSendTimeoutMs)) {
       LOG_ERROR("Failed to send TLS message");
       connected_ = false;
       return false;
@@ -678,24 +651,19 @@ bool ClusterAgentClient::receiveMessage(AgentMessage& msg) {
   }
 
   // 解析头部
-  msg.magic = (static_cast<uint32_t>(header[0]) << 24) |
-              (static_cast<uint32_t>(header[1]) << 16) |
-              (static_cast<uint32_t>(header[2]) << 8) |
-              static_cast<uint32_t>(header[3]);
+  msg.magic = (static_cast<uint32_t>(header[0]) << 24) | (static_cast<uint32_t>(header[1]) << 16) |
+              (static_cast<uint32_t>(header[2]) << 8) | static_cast<uint32_t>(header[3]);
 
   // 验证 magic number
   if (msg.magic != MAGIC_NUMBER) {
-    LOG_ERROR("Invalid magic number in message: 0x" +
-              std::to_string(msg.magic));
+    LOG_ERROR("Invalid magic number in message: 0x" + std::to_string(msg.magic));
     return false;
   }
 
   // 解析消息类型和长度
   msg.type = static_cast<AgentMessageType>(header[4]);
-  msg.length = (static_cast<uint32_t>(header[5]) << 24) |
-               (static_cast<uint32_t>(header[6]) << 16) |
-               (static_cast<uint32_t>(header[7]) << 8) |
-               static_cast<uint32_t>(header[8]);
+  msg.length = (static_cast<uint32_t>(header[5]) << 24) | (static_cast<uint32_t>(header[6]) << 16) |
+               (static_cast<uint32_t>(header[7]) << 8) | static_cast<uint32_t>(header[8]);
 
   // 检查消息长度是否合理（最大 10MB）
   if (msg.length > 10 * 1024 * 1024) {
@@ -708,8 +676,7 @@ bool ClusterAgentClient::receiveMessage(AgentMessage& msg) {
     msg.payload.resize(msg.length);
 
     if (tls_) {
-      if (!tls_->readAll(msg.payload.data(), static_cast<int>(msg.length),
-                         5000)) {
+      if (!tls_->readAll(msg.payload.data(), static_cast<int>(msg.length), 5000)) {
         LOG_WARN("Failed to receive TLS message payload");
         connected_ = false;
         return false;
@@ -727,8 +694,7 @@ bool ClusterAgentClient::receiveMessage(AgentMessage& msg) {
           return false;
         }
 
-        ssize_t n =
-            recv(sockFd_, &msg.payload[totalRead], msg.length - totalRead, 0);
+        ssize_t n = recv(sockFd_, &msg.payload[totalRead], msg.length - totalRead, 0);
         if (n > 0) {
           totalRead += n;
           continue;
@@ -742,8 +708,7 @@ bool ClusterAgentClient::receiveMessage(AgentMessage& msg) {
         if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
           continue;
         }
-        LOG_ERROR("Recv error during payload: " +
-                  std::string(strerror(errno)));
+        LOG_ERROR("Recv error during payload: " + std::string(strerror(errno)));
         connected_ = false;
         return false;
       }

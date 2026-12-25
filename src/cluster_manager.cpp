@@ -78,8 +78,7 @@ std::string getSocketLocalIp(int fd) {
   struct sockaddr_storage localAddr;
   socklen_t localLen = sizeof(localAddr);
   memset(&localAddr, 0, sizeof(localAddr));
-  if (getsockname(fd, reinterpret_cast<struct sockaddr*>(&localAddr),
-                  &localLen) != 0) {
+  if (getsockname(fd, reinterpret_cast<struct sockaddr*>(&localAddr), &localLen) != 0) {
     return "";
   }
 
@@ -95,16 +94,14 @@ std::string getSocketPeerIp(int fd) {
   struct sockaddr_storage peerAddr;
   socklen_t peerLen = sizeof(peerAddr);
   memset(&peerAddr, 0, sizeof(peerAddr));
-  if (getpeername(fd, reinterpret_cast<struct sockaddr*>(&peerAddr),
-                  &peerLen) != 0) {
+  if (getpeername(fd, reinterpret_cast<struct sockaddr*>(&peerAddr), &peerLen) != 0) {
     return "";
   }
 
   return sockaddrToIp(reinterpret_cast<struct sockaddr*>(&peerAddr));
 }
 
-int createTcpListener(const std::string& bindHost, int bindPort,
-                      int* actualPort) {
+int createTcpListener(const std::string& bindHost, int bindPort, int* actualPort) {
   if (actualPort != nullptr) {
     *actualPort = 0;
   }
@@ -125,15 +122,14 @@ int createTcpListener(const std::string& bindHost, int bindPort,
   const int gaiRet = getaddrinfo(node, service.c_str(), &hints, &result);
   if (gaiRet != 0 || result == nullptr) {
     LOG_WARN("Failed to resolve listener address " +
-             (bindHost.empty() ? std::string("*") : bindHost) + ":" + service +
-             " - " + std::string(gai_strerror(gaiRet)));
+             (bindHost.empty() ? std::string("*") : bindHost) + ":" + service + " - " +
+             std::string(gai_strerror(gaiRet)));
     return -1;
   }
 
   int listenFd = -1;
   for (auto* ai = result; ai != nullptr; ai = ai->ai_next) {
-    listenFd =
-        socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
+    listenFd = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
     if (listenFd < 0) {
       continue;
     }
@@ -160,17 +156,14 @@ int createTcpListener(const std::string& bindHost, int bindPort,
 
     struct sockaddr_storage boundAddr;
     socklen_t boundLen = sizeof(boundAddr);
-    if (getsockname(listenFd, reinterpret_cast<struct sockaddr*>(&boundAddr),
-                    &boundLen) == 0) {
+    if (getsockname(listenFd, reinterpret_cast<struct sockaddr*>(&boundAddr), &boundLen) == 0) {
       if (boundAddr.ss_family == AF_INET) {
-        const auto* v4 =
-            reinterpret_cast<const struct sockaddr_in*>(&boundAddr);
+        const auto* v4 = reinterpret_cast<const struct sockaddr_in*>(&boundAddr);
         if (actualPort != nullptr) {
           *actualPort = ntohs(v4->sin_port);
         }
       } else if (boundAddr.ss_family == AF_INET6) {
-        const auto* v6 =
-            reinterpret_cast<const struct sockaddr_in6*>(&boundAddr);
+        const auto* v6 = reinterpret_cast<const struct sockaddr_in6*>(&boundAddr);
         if (actualPort != nullptr) {
           *actualPort = ntohs(v6->sin6_port);
         }
@@ -194,8 +187,7 @@ bool readExactWithTimeout(int fd, void* buffer, size_t len, int timeoutMs) {
 
   auto* out = reinterpret_cast<uint8_t*>(buffer);
   size_t totalRead = 0;
-  const auto deadline =
-      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
 
   while (totalRead < len) {
     const ssize_t n = recv(fd, out + totalRead, len - totalRead, 0);
@@ -218,9 +210,10 @@ bool readExactWithTimeout(int fd, void* buffer, size_t len, int timeoutMs) {
         return false;
       }
       const int waitMs = static_cast<int>(
-          std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
-              .count());
-      struct pollfd pfd{fd, POLLIN, 0};
+          std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+      struct pollfd pfd {
+        fd, POLLIN, 0
+      };
       if (poll(&pfd, 1, waitMs) <= 0) {
         return false;
       }
@@ -241,8 +234,7 @@ bool buildSecurePayload(const std::string& plaintext, const std::string& token,
   std::string ivHex;
   std::string ciphertextHex;
   std::string tagHex;
-  if (!encryptWithTokenAesGcm(plaintext, token, saltHex, ivHex, ciphertextHex,
-                              tagHex)) {
+  if (!encryptWithTokenAesGcm(plaintext, token, saltHex, ivHex, ciphertextHex, tagHex)) {
     return false;
   }
 
@@ -289,12 +281,8 @@ bool receiveFramedJson(int fd, int timeoutMs, nlohmann::json& frame) {
 // AgentConnection 实现
 // ============================================
 
-AgentConnection::AgentConnection(int fd, ClusterManager* manager,
-                                 std::unique_ptr<TlsTransport> tls)
-    : fd_(fd)
-    , tls_(std::move(tls))
-    , tlsHandshaking_(tls_ != nullptr)
-    , manager_(manager) {}
+AgentConnection::AgentConnection(int fd, ClusterManager* manager, std::unique_ptr<TlsTransport> tls)
+    : fd_(fd), tls_(std::move(tls)), tlsHandshaking_(tls_ != nullptr), manager_(manager) {}
 
 AgentConnection::~AgentConnection() { close(); }
 
@@ -427,21 +415,18 @@ int AgentConnection::onRead() {
 
   // 尝试解析消息（ET 模式下必须持续解析直到数据不足）
   while (readBuffer_.readableBytes() >= 9) {
-    const auto* data =
-        reinterpret_cast<const uint8_t*>(readBuffer_.readableData());
+    const auto* data = reinterpret_cast<const uint8_t*>(readBuffer_.readableData());
     const uint32_t magic = (static_cast<uint32_t>(data[0]) << 24) |
                            (static_cast<uint32_t>(data[1]) << 16) |
-                           (static_cast<uint32_t>(data[2]) << 8) |
-                           static_cast<uint32_t>(data[3]);
+                           (static_cast<uint32_t>(data[2]) << 8) | static_cast<uint32_t>(data[3]);
     if (magic != MAGIC_NUMBER) {
       LOG_WARN("Invalid agent message magic on fd " + std::to_string(fd_));
       return -1;
     }
 
-    const uint32_t payloadLen = (static_cast<uint32_t>(data[5]) << 24) |
-                                (static_cast<uint32_t>(data[6]) << 16) |
-                                (static_cast<uint32_t>(data[7]) << 8) |
-                                static_cast<uint32_t>(data[8]);
+    const uint32_t payloadLen =
+        (static_cast<uint32_t>(data[5]) << 24) | (static_cast<uint32_t>(data[6]) << 16) |
+        (static_cast<uint32_t>(data[7]) << 8) | static_cast<uint32_t>(data[8]);
     if (payloadLen > kMaxAgentMessageSize) {
       LOG_WARN("Agent message too large on fd " + std::to_string(fd_) +
                ", len=" + std::to_string(payloadLen));
@@ -455,8 +440,7 @@ int AgentConnection::onRead() {
 
     AgentMessage msg;
     if (!AgentMessage::deserialize(data, frameSize, msg)) {
-      LOG_WARN("Failed to deserialize agent message on fd " +
-               std::to_string(fd_));
+      LOG_WARN("Failed to deserialize agent message on fd " + std::to_string(fd_));
       return -1;
     }
 
@@ -501,8 +485,7 @@ int AgentConnection::onWrite() {
       while (writeBuffer_.readableBytes() > 0) {
         TlsTransport::IoResult result;
         int n = tls_->write(writeBuffer_.readableData(),
-                            static_cast<int>(writeBuffer_.readableBytes()),
-                            result);
+                            static_cast<int>(writeBuffer_.readableBytes()), result);
         if (n > 0) {
           writeBuffer_.retrieve(static_cast<size_t>(n));
           continue;
@@ -523,8 +506,8 @@ int AgentConnection::onWrite() {
       }
     } else {
       while (writeBuffer_.readableBytes() > 0) {
-        ssize_t n = send(fd_, writeBuffer_.readableData(),
-                         writeBuffer_.readableBytes(), MSG_NOSIGNAL);
+        ssize_t n =
+            send(fd_, writeBuffer_.readableData(), writeBuffer_.readableBytes(), MSG_NOSIGNAL);
         if (n > 0) {
           writeBuffer_.retrieve(static_cast<size_t>(n));
           continue;
@@ -581,8 +564,7 @@ void AgentConnection::handleMessage(const AgentMessage& msg) {
       handleCommand(msg.payload);
       break;
     default:
-      LOG_WARN("Unknown message type: " +
-               std::to_string(static_cast<int>(msg.type)));
+      LOG_WARN("Unknown message type: " + std::to_string(static_cast<int>(msg.type)));
       break;
   }
 }
@@ -610,10 +592,9 @@ void AgentConnection::handleRegister(const std::string& payload) {
     std::string tokenUsed;
     if (manager_ == nullptr ||
         !manager_->decryptAgentPayload(
-            agentIdHint, trimString(secure.value("salt", "")),
-            trimString(secure.value("iv", "")),
-            trimString(secure.value("ciphertext", "")),
-            trimString(secure.value("tag", "")), decrypted, &tokenUsed)) {
+            agentIdHint, trimString(secure.value("salt", "")), trimString(secure.value("iv", "")),
+            trimString(secure.value("ciphertext", "")), trimString(secure.value("tag", "")),
+            decrypted, &tokenUsed)) {
       sendResponse(false, "Unauthorized");
       return;
     }
@@ -622,11 +603,10 @@ void AgentConnection::handleRegister(const std::string& payload) {
     registerJson = json::parse(decrypted);
     // 安全校验：解密后的 agentId 必须与 hint 一致（防止 shared token 路径下
     // Agent A 用自己的 token 注册成 Agent B 的身份，劫持发往 B 的转发请求）。
-    const std::string decryptedAgentId =
-        trimString(registerJson.value("agentId", ""));
+    const std::string decryptedAgentId = trimString(registerJson.value("agentId", ""));
     if (agentIdHint.empty() || decryptedAgentId != agentIdHint) {
-      LOG_WARN("Decrypted agentId (" + decryptedAgentId +
-               ") does not match hint (" + agentIdHint + "), rejecting");
+      LOG_WARN("Decrypted agentId (" + decryptedAgentId + ") does not match hint (" + agentIdHint +
+               "), rejecting");
       sendResponse(false, "Unauthorized");
       return;
     }
@@ -659,24 +639,20 @@ void AgentConnection::handleRegister(const std::string& payload) {
 
   const int64_t requestTs = registerJson.value("ts", static_cast<int64_t>(0));
   if (!validateTimestampWindow(requestTs)) {
-    LOG_WARN("Invalid register payload: timestamp rejected for agent " +
-             info.agentId);
+    LOG_WARN("Invalid register payload: timestamp rejected for agent " + info.agentId);
     sendSecureResponse(false, "Request expired", responseToken);
     return;
   }
 
   const std::string nonce = trimString(registerJson.value("nonce", ""));
   if (manager_ == nullptr ||
-      !manager_->validateAndRememberRegisterNonce(info.agentId, nonce,
-                                                  kSecureNonceTtlSeconds)) {
-    LOG_WARN("Invalid register payload: replay detected for agent " +
-             info.agentId);
+      !manager_->validateAndRememberRegisterNonce(info.agentId, nonce, kSecureNonceTtlSeconds)) {
+    LOG_WARN("Invalid register payload: replay detected for agent " + info.agentId);
     sendSecureResponse(false, "Replay detected", responseToken);
     return;
   }
 
-  if (registerJson.contains("services") &&
-      registerJson["services"].is_array()) {
+  if (registerJson.contains("services") && registerJson["services"].is_array()) {
     for (const auto& item : registerJson["services"]) {
       if (!item.is_object()) {
         continue;
@@ -715,7 +691,8 @@ void AgentConnection::handleRegister(const std::string& payload) {
 
 void AgentConnection::handleHeartbeat(const std::string& /*payload*/) {
   const int fd = fd_.load();
-  if (fd < 0 || agentId_.empty() || !manager_ || !manager_->updateHeartbeat(agentId_, fd)) {
+  if (fd < 0 || agentId_.empty() || manager_ == nullptr ||
+      !manager_->updateHeartbeat(agentId_, fd)) {
     sendResponse(false, "Not registered");
     return;
   }
@@ -737,7 +714,7 @@ void AgentConnection::handleUnregister(const std::string& /*payload*/) {
       responseToken = agent->authToken;
     }
   }
-  if (int fd = fd_.load(); fd >= 0 && !agentId_.empty() && manager_) {
+  if (int fd = fd_.load(); fd >= 0 && !agentId_.empty() && manager_ != nullptr) {
     manager_->unregisterAgentByConnection(agentId_, fd);
   }
   if (!responseToken.empty()) {
@@ -772,11 +749,11 @@ void AgentConnection::handleCommand(const std::string& payload) {
     }
 
     std::string decrypted;
-    if (manager_ == nullptr || !manager_->decryptAdminPayload(
-                         trimString(secure.value("salt", "")),
-                         trimString(secure.value("iv", "")),
-                         trimString(secure.value("ciphertext", "")),
-                         trimString(secure.value("tag", "")), decrypted)) {
+    if (manager_ == nullptr ||
+        !manager_->decryptAdminPayload(trimString(secure.value("salt", "")),
+                                       trimString(secure.value("iv", "")),
+                                       trimString(secure.value("ciphertext", "")),
+                                       trimString(secure.value("tag", "")), decrypted)) {
       sendResponse(false, "Unauthorized");
       return;
     }
@@ -796,8 +773,7 @@ void AgentConnection::handleCommand(const std::string& payload) {
   }
   const auto now = std::chrono::system_clock::now();
   const int64_t nowTs =
-      std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch())
-          .count();
+      std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count();
   if (requestTs < (nowTs - 300) || requestTs > (nowTs + 300)) {
     sendResponse(false, "Request expired");
     return;
@@ -881,8 +857,7 @@ void AgentConnection::handleCommand(const std::string& payload) {
     return;
   }
 
-  if (op == "get_user" || op == "create_user" || op == "update_user" ||
-      op == "delete_user") {
+  if (op == "get_user" || op == "create_user" || op == "update_user" || op == "delete_user") {
     const std::string username = trimString(req.value("username", ""));
     if (username.empty()) {
       sendResponse(false, "Missing username");
@@ -936,32 +911,31 @@ void AgentConnection::handleCommand(const std::string& payload) {
         return;
       }
 
-      const bool updated =
-          configManager.updateUser(username, [&](UserAuthInfo& user) {
-            if (req.contains("password")) {
-              const std::string password = req.value("password", "");
-              if (password.empty()) {
-                return false;
-              }
-              user.passwordHash = security::hashPasswordPbkdf2(password);
-              if (user.passwordHash.empty()) {
-                return false;
-              }
-            }
-            if (req.contains("publicKey")) {
-              user.publicKey = trimString(req.value("publicKey", ""));
-            }
-            if (req.value("clearPublicKey", false)) {
-              user.publicKey.clear();
-            }
-            if (req.contains("mustChangePassword")) {
-              user.mustChangePassword = req.value("mustChangePassword", false);
-            }
-            if (req.contains("enabled")) {
-              user.enabled = req.value("enabled", true);
-            }
-            return true;
-          });
+      const bool updated = configManager.updateUser(username, [&](UserAuthInfo& user) {
+        if (req.contains("password")) {
+          const std::string password = req.value("password", "");
+          if (password.empty()) {
+            return false;
+          }
+          user.passwordHash = security::hashPasswordPbkdf2(password);
+          if (user.passwordHash.empty()) {
+            return false;
+          }
+        }
+        if (req.contains("publicKey")) {
+          user.publicKey = trimString(req.value("publicKey", ""));
+        }
+        if (req.value("clearPublicKey", false)) {
+          user.publicKey.clear();
+        }
+        if (req.contains("mustChangePassword")) {
+          user.mustChangePassword = req.value("mustChangePassword", false);
+        }
+        if (req.contains("enabled")) {
+          user.enabled = req.value("enabled", true);
+        }
+        return true;
+      });
 
       if (!updated) {
         sendResponse(false, "Failed to update user");
@@ -985,8 +959,7 @@ void AgentConnection::handleCommand(const std::string& payload) {
     return;
   }
 
-  if (op == "get_node" || op == "create_node" || op == "update_node" ||
-      op == "delete_node") {
+  if (op == "get_node" || op == "create_node" || op == "update_node" || op == "delete_node") {
     const std::string agentId = trimString(req.value("agentId", ""));
     if (agentId.empty()) {
       sendResponse(false, "Missing agentId");
@@ -1091,8 +1064,7 @@ void AgentConnection::sendResponse(bool success, const std::string& message) {
   int fdSnapshot = -1;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    writeBuffer_.append(reinterpret_cast<const char*>(data.data()),
-                        data.size());
+    writeBuffer_.append(reinterpret_cast<const char*>(data.data()), data.size());
     needEnableWrite = writeBuffer_.readableBytes() > 0;
     if (writeEventEnabled_ != needEnableWrite) {
       writeEventEnabled_ = needEnableWrite;
@@ -1109,8 +1081,7 @@ void AgentConnection::sendResponse(bool success, const std::string& message) {
   onWrite();
 }
 
-void AgentConnection::sendSecureResponse(bool success,
-                                         const std::string& message,
+void AgentConnection::sendSecureResponse(bool success, const std::string& message,
                                          const std::string& token) {
   if (token.empty()) {
     sendResponse(success, message);
@@ -1131,8 +1102,7 @@ void AgentConnection::sendSecureResponse(bool success,
   int fdSnapshot = -1;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    writeBuffer_.append(reinterpret_cast<const char*>(data.data()),
-                        data.size());
+    writeBuffer_.append(reinterpret_cast<const char*>(data.data()), data.size());
     needEnableWrite = writeBuffer_.readableBytes() > 0;
     if (writeEventEnabled_ != needEnableWrite) {
       writeEventEnabled_ = needEnableWrite;
@@ -1195,8 +1165,7 @@ bool AgentConnection::sendMessage(const AgentMessage& msg) {
   if (tls_) {
     // TLS 模式下异步入队，由事件循环线程执行 SSL_write，
     // 避免在转发任务线程中阻塞并与事件循环竞争 SSL 对象。
-    writeBuffer_.append(reinterpret_cast<const char*>(data.data()),
-                        data.size());
+    writeBuffer_.append(reinterpret_cast<const char*>(data.data()), data.size());
     if (!writeEventEnabled_) {
       writeEventEnabled_ = true;
       if (manager_ != nullptr) {
@@ -1224,15 +1193,13 @@ ClusterManager::ClusterManager()
       reverseTunnelPortEnd_(kDefaultReverseTunnelPortEnd),
       reverseTunnelRetries_(kDefaultReverseTunnelRetries),
       reverseTunnelAcceptTimeoutMs_(kDefaultTunnelAcceptTimeoutMs),
-      reverseTunnelPortCursor_(
-          static_cast<unsigned>(kDefaultReverseTunnelPortStart)),
+      reverseTunnelPortCursor_(static_cast<unsigned>(kDefaultReverseTunnelPortStart)),
       forwardTaskThreads_(kDefaultForwardTaskThreads),
       bridgeIdleTimeoutSeconds_(kDefaultBridgeIdleTimeoutSeconds) {}
 
 ClusterManager::~ClusterManager() { stop(); }
 
-bool ClusterManager::setTlsOptions(const std::string& certFile,
-                                   const std::string& keyFile,
+bool ClusterManager::setTlsOptions(const std::string& certFile, const std::string& keyFile,
                                    const std::string& caFile) {
   const bool certProvided = !certFile.empty();
   const bool keyProvided = !keyFile.empty();
@@ -1315,17 +1282,15 @@ bool ClusterManager::initialize(const std::string& listenAddr, int port,
     return false;
   }
 
-  LOG_INFO("ClusterManager initialized on " + listenAddr + ":" +
-           std::to_string(port));
+  LOG_INFO("ClusterManager initialized on " + listenAddr + ":" + std::to_string(port));
   return true;
 }
 
-void ClusterManager::setReverseTunnelOptions(int portStart, int portEnd,
-                                             int retries, int acceptTimeoutMs) {
+void ClusterManager::setReverseTunnelOptions(int portStart, int portEnd, int retries,
+                                             int acceptTimeoutMs) {
   if (portStart <= 0 || portStart > 65535 || portEnd <= 0 || portEnd > 65535 ||
       portStart > portEnd) {
-    LOG_WARN(
-        "Invalid reverse tunnel port range provided, fallback to defaults");
+    LOG_WARN("Invalid reverse tunnel port range provided, fallback to defaults");
     portStart = kDefaultReverseTunnelPortStart;
     portEnd = kDefaultReverseTunnelPortEnd;
   }
@@ -1334,8 +1299,7 @@ void ClusterManager::setReverseTunnelOptions(int portStart, int portEnd,
     retries = kDefaultReverseTunnelRetries;
   }
   if (acceptTimeoutMs <= 0) {
-    LOG_WARN(
-        "Invalid reverse tunnel accept timeout provided, fallback to default");
+    LOG_WARN("Invalid reverse tunnel accept timeout provided, fallback to default");
     acceptTimeoutMs = kDefaultTunnelAcceptTimeoutMs;
   }
 
@@ -1345,16 +1309,15 @@ void ClusterManager::setReverseTunnelOptions(int portStart, int portEnd,
   reverseTunnelAcceptTimeoutMs_ = acceptTimeoutMs;
   reverseTunnelPortCursor_.store(static_cast<unsigned>(portStart));
 
-  LOG_INFO("Reverse tunnel options updated: ports=" +
-           std::to_string(reverseTunnelPortStart_) + "-" +
-           std::to_string(reverseTunnelPortEnd_) + ", retries=" +
-           std::to_string(reverseTunnelRetries_) + ", acceptTimeoutMs=" +
-           std::to_string(reverseTunnelAcceptTimeoutMs_));
+  LOG_INFO("Reverse tunnel options updated: ports=" + std::to_string(reverseTunnelPortStart_) +
+           "-" + std::to_string(reverseTunnelPortEnd_) +
+           ", retries=" + std::to_string(reverseTunnelRetries_) +
+           ", acceptTimeoutMs=" + std::to_string(reverseTunnelAcceptTimeoutMs_));
 }
 
 std::tuple<int, int, int, int> ClusterManager::getReverseTunnelOptions() const {
-  return std::make_tuple(reverseTunnelPortStart_, reverseTunnelPortEnd_,
-                         reverseTunnelRetries_, reverseTunnelAcceptTimeoutMs_);
+  return std::make_tuple(reverseTunnelPortStart_, reverseTunnelPortEnd_, reverseTunnelRetries_,
+                         reverseTunnelAcceptTimeoutMs_);
 }
 
 bool ClusterManager::start() {
@@ -1368,9 +1331,8 @@ bool ClusterManager::start() {
 
   // 启动定时器检查心跳
   timerThread_ = std::make_unique<TimerThread>();
+  timerThread_->scheduleRepeat(std::chrono::seconds(30), [this]() { this->checkAgentHealth(); });
   timerThread_->start();
-  timerThread_->scheduleRepeat(std::chrono::seconds(30),
-                               [this]() { this->checkAgentHealth(); });
 
   LOG_INFO("ClusterManager started");
   return true;
@@ -1390,8 +1352,7 @@ void ClusterManager::stop() {
     std::lock_guard<std::mutex> lock(mutex_);
     listenFd = listenFd_;
     listenFd_ = -1;
-    connectionsToClose.reserve(pendingConnections_.size() +
-                               agentConnections_.size());
+    connectionsToClose.reserve(pendingConnections_.size() + agentConnections_.size());
     for (const auto& pair : pendingConnections_) {
       if (pair.second) {
         connectionsToClose.push_back(pair.second);
@@ -1439,11 +1400,10 @@ bool ClusterManager::registerAgent(const AgentInfo& info, int controlFd) {
   std::string effectiveHostname = info.hostname;
   std::vector<ServiceInfo> effectiveServices = info.services;
 
-  if (configIt == agentConfigs_.end() && tokenIt == agentTokens_.end() &&
-      !sharedToken_.empty() && timingSafeEqual(info.authToken, sharedToken_)) {
+  if (configIt == agentConfigs_.end() && tokenIt == agentTokens_.end() && !sharedToken_.empty() &&
+      timingSafeEqual(info.authToken, sharedToken_)) {
     tokenValid = true;
-    LOG_INFO("Agent " + info.agentId +
-             " authenticated by shared cluster token");
+    LOG_INFO("Agent " + info.agentId + " authenticated by shared cluster token");
   }
 
   if (!tokenValid && configIt != agentConfigs_.end()) {
@@ -1460,8 +1420,7 @@ bool ClusterManager::registerAgent(const AgentInfo& info, int controlFd) {
       if (!configIt->second.services.empty()) {
         effectiveServices = configIt->second.services;
       }
-      LOG_INFO("Using pre-configured IP for agent " + info.agentId + ": " +
-               effectiveIp);
+      LOG_INFO("Using pre-configured IP for agent " + info.agentId + ": " + effectiveIp);
     }
   } else if (!tokenValid && tokenIt != agentTokens_.end()) {
     // 简单格式，只验证 token
@@ -1479,8 +1438,7 @@ bool ClusterManager::registerAgent(const AgentInfo& info, int controlFd) {
 
   // 检查 IP 是否有效（不能是回环地址）
   if (effectiveIp.empty() || isLoopbackTargetHost(effectiveIp)) {
-    LOG_ERROR("Invalid IP address for agent " + info.agentId + ": " +
-              effectiveIp);
+    LOG_ERROR("Invalid IP address for agent " + info.agentId + ": " + effectiveIp);
     LOG_ERROR("Please configure a valid IP in agent_tokens.conf");
     return false;
   }
@@ -1490,12 +1448,10 @@ bool ClusterManager::registerAgent(const AgentInfo& info, int controlFd) {
     if (!existingIt->second->hostname.empty()) {
       hostnameToAgentId_.erase(existingIt->second->hostname);
     }
-    if (existingIt->second->controlFd >= 0 &&
-        existingIt->second->controlFd != controlFd) {
+    if (existingIt->second->controlFd >= 0 && existingIt->second->controlFd != controlFd) {
       pendingConnections_.erase(existingIt->second->controlFd);
       pendingSince_.erase(existingIt->second->controlFd);
-      LOG_WARN("Agent " + info.agentId +
-               " re-registered with new control connection, old fd=" +
+      LOG_WARN("Agent " + info.agentId + " re-registered with new control connection, old fd=" +
                std::to_string(existingIt->second->controlFd) +
                ", new fd=" + std::to_string(controlFd));
     }
@@ -1530,8 +1486,8 @@ bool ClusterManager::registerAgent(const AgentInfo& info, int controlFd) {
 
   lock.unlock();
   if (replaced) replaced->close();
-  LOG_INFO("Agent registered: " + info.agentId + " (" + agent->hostname +
-           ") at " + agent->ipAddress);
+  LOG_INFO("Agent registered: " + info.agentId + " (" + agent->hostname + ") at " +
+           agent->ipAddress);
   return true;
 }
 
@@ -1539,8 +1495,7 @@ void ClusterManager::unregisterAgent(const std::string& agentId) {
   unregisterAgentByConnection(agentId, -1);
 }
 
-void ClusterManager::unregisterAgentByConnection(const std::string& agentId,
-                                                 int controlFd) {
+void ClusterManager::unregisterAgentByConnection(const std::string& agentId, int controlFd) {
   std::lock_guard<std::mutex> lock(mutex_);
 
   auto it = agents_.find(agentId);
@@ -1550,9 +1505,8 @@ void ClusterManager::unregisterAgentByConnection(const std::string& agentId,
 
   // 如果指定了 fd，则仅在 fd 匹配当前控制连接时才执行注销，避免旧连接误删新会话
   if (controlFd >= 0 && it->second->controlFd != controlFd) {
-    LOG_DEBUG("Ignore stale unregister for agent " + agentId +
-              ", stale fd=" + std::to_string(controlFd) +
-              ", current fd=" + std::to_string(it->second->controlFd));
+    LOG_DEBUG("Ignore stale unregister for agent " + agentId + ", stale fd=" +
+              std::to_string(controlFd) + ", current fd=" + std::to_string(it->second->controlFd));
     return;
   }
 
@@ -1586,8 +1540,7 @@ bool ClusterManager::updateHeartbeat(const std::string& agentId, int controlFd) 
   return false;
 }
 
-std::shared_ptr<AgentInfo> ClusterManager::getAgent(
-    const std::string& agentId) {
+std::shared_ptr<AgentInfo> ClusterManager::getAgent(const std::string& agentId) {
   std::lock_guard<std::mutex> lock(mutex_);
 
   auto it = agents_.find(agentId);
@@ -1598,8 +1551,7 @@ std::shared_ptr<AgentInfo> ClusterManager::getAgent(
   return nullptr;
 }
 
-std::shared_ptr<AgentInfo> ClusterManager::findAgentByHostname(
-    const std::string& hostname) {
+std::shared_ptr<AgentInfo> ClusterManager::findAgentByHostname(const std::string& hostname) {
   std::lock_guard<std::mutex> lock(mutex_);
 
   auto it = hostnameToAgentId_.find(hostname);
@@ -1636,8 +1588,7 @@ size_t ClusterManager::getOnlineAgentCount() const {
   return count;
 }
 
-bool ClusterManager::verifyAgentToken(const std::string& agentId,
-                                      const std::string& token) {
+bool ClusterManager::verifyAgentToken(const std::string& agentId, const std::string& token) {
   if (token.empty()) {
     return false;
   }
@@ -1668,25 +1619,19 @@ bool ClusterManager::validateAdminToken(const std::string& token) const {
   return !adminToken_.empty() && timingSafeEqual(adminToken_, token);
 }
 
-bool ClusterManager::decryptAdminPayload(const std::string& saltHex,
-                                         const std::string& ivHex,
+bool ClusterManager::decryptAdminPayload(const std::string& saltHex, const std::string& ivHex,
                                          const std::string& ciphertextHex,
-                                         const std::string& tagHex,
-                                         std::string& plaintext) const {
+                                         const std::string& tagHex, std::string& plaintext) const {
   std::lock_guard<std::mutex> lock(mutex_);
   if (adminToken_.empty()) {
     return false;
   }
-  return decryptWithTokenAesGcm(saltHex, ivHex, ciphertextHex, tagHex,
-                                adminToken_, plaintext);
+  return decryptWithTokenAesGcm(saltHex, ivHex, ciphertextHex, tagHex, adminToken_, plaintext);
 }
 
-bool ClusterManager::decryptAgentPayload(const std::string& agentIdHint,
-                                         const std::string& saltHex,
-                                         const std::string& ivHex,
-                                         const std::string& ciphertextHex,
-                                         const std::string& tagHex,
-                                         std::string& plaintext,
+bool ClusterManager::decryptAgentPayload(const std::string& agentIdHint, const std::string& saltHex,
+                                         const std::string& ivHex, const std::string& ciphertextHex,
+                                         const std::string& tagHex, std::string& plaintext,
                                          std::string* tokenUsed) const {
   std::lock_guard<std::mutex> lock(mutex_);
 
@@ -1695,8 +1640,7 @@ bool ClusterManager::decryptAgentPayload(const std::string& agentIdHint,
       return false;
     }
     std::string decrypted;
-    if (!decryptWithTokenAesGcm(saltHex, ivHex, ciphertextHex, tagHex, token,
-                                decrypted)) {
+    if (!decryptWithTokenAesGcm(saltHex, ivHex, ciphertextHex, tagHex, token, decrypted)) {
       return false;
     }
     plaintext = std::move(decrypted);
@@ -1718,11 +1662,7 @@ bool ClusterManager::decryptAgentPayload(const std::string& agentIdHint,
     }
   }
 
-  if (!agentIdHint.empty() && tryDecrypt(sharedToken_)) {
-    return true;
-  }
-
-  return false;
+  return !agentIdHint.empty() && tryDecrypt(sharedToken_);
 }
 
 std::vector<AgentTokenConfig> ClusterManager::listConfiguredAgents() const {
@@ -1732,10 +1672,9 @@ std::vector<AgentTokenConfig> ClusterManager::listConfiguredAgents() const {
   for (const auto& pair : agentConfigs_) {
     nodes.push_back(pair.second);
   }
-  std::sort(nodes.begin(), nodes.end(),
-            [](const AgentTokenConfig& a, const AgentTokenConfig& b) {
-              return a.agentId < b.agentId;
-            });
+  std::sort(nodes.begin(), nodes.end(), [](const AgentTokenConfig& a, const AgentTokenConfig& b) {
+    return a.agentId < b.agentId;
+  });
   return nodes;
 }
 
@@ -1754,8 +1693,7 @@ std::optional<AgentTokenConfig> ClusterManager::getConfiguredAgent(
 }
 
 bool ClusterManager::saveAgentTokensToFile(
-    const std::string& path,
-    const std::unordered_map<std::string, std::string>& simpleTokens,
+    const std::string& path, const std::unordered_map<std::string, std::string>& simpleTokens,
     const std::unordered_map<std::string, AgentTokenConfig>& agentConfigs) {
   if (path.empty()) {
     return true;
@@ -1767,14 +1705,14 @@ bool ClusterManager::saveAgentTokensToFile(
   if (!parentPath.empty()) {
     fs::create_directories(parentPath, ec);
     if (ec) {
-      LOG_ERROR("Failed to create agent token directory: " +
-                parentPath.string() + ", err=" + ec.message());
+      LOG_ERROR("Failed to create agent token directory: " + parentPath.string() +
+                ", err=" + ec.message());
       return false;
     }
   }
 
-  std::vector<std::pair<std::string, std::string>> sortedSimpleTokens(
-      simpleTokens.begin(), simpleTokens.end());
+  std::vector<std::pair<std::string, std::string>> sortedSimpleTokens(simpleTokens.begin(),
+                                                                      simpleTokens.end());
   std::sort(sortedSimpleTokens.begin(), sortedSimpleTokens.end(),
             [](const auto& a, const auto& b) { return a.first < b.first; });
 
@@ -1783,17 +1721,14 @@ bool ClusterManager::saveAgentTokensToFile(
   for (const auto& pair : agentConfigs) {
     sortedConfigs.push_back(pair.second);
   }
-  std::sort(sortedConfigs.begin(), sortedConfigs.end(),
-            [](const AgentTokenConfig& a, const AgentTokenConfig& b) {
-              return a.agentId < b.agentId;
-            });
+  std::sort(
+      sortedConfigs.begin(), sortedConfigs.end(),
+      [](const AgentTokenConfig& a, const AgentTokenConfig& b) { return a.agentId < b.agentId; });
 
-  const fs::path tempPath =
-      filePath.string() + ".tmp." + std::to_string(::getpid());
+  const fs::path tempPath = filePath.string() + ".tmp." + std::to_string(::getpid());
   std::ofstream file(tempPath, std::ios::out | std::ios::trunc);
   if (!file.is_open()) {
-    LOG_ERROR("Failed to open agent token file for write: " +
-              tempPath.string());
+    LOG_ERROR("Failed to open agent token file for write: " + tempPath.string());
     return false;
   }
 
@@ -1820,8 +1755,7 @@ bool ClusterManager::saveAgentTokensToFile(
       file << "hostname = " << config.hostname << "\n";
     }
     for (const auto& service : config.services) {
-      file << "service = " << service.name << ":" << service.type << ":"
-           << service.port;
+      file << "service = " << service.name << ":" << service.type << ":" << service.port;
       if (!service.description.empty()) {
         file << ":" << service.description;
       }
@@ -1841,8 +1775,7 @@ bool ClusterManager::saveAgentTokensToFile(
   if (::rename(tempPath.c_str(), path.c_str()) != 0) {
     const std::string error = std::strerror(errno);
     fs::remove(tempPath, ec);
-    LOG_ERROR("Failed to replace agent token file: " + path +
-              ", err=" + error);
+    LOG_ERROR("Failed to replace agent token file: " + path + ", err=" + error);
     return false;
   }
   chmod(path.c_str(), 0600);
@@ -1921,8 +1854,7 @@ bool ClusterManager::deleteConfiguredAgent(const std::string& agentId) {
   return removed;
 }
 
-int ClusterManager::establishForwardConnection(const std::string& agentId,
-                                               int targetPort,
+int ClusterManager::establishForwardConnection(const std::string& agentId, int targetPort,
                                                const std::string& expectedHost,
                                                const std::atomic<bool>* cancelled) {
   std::shared_ptr<AgentInfo> agent;
@@ -1973,34 +1905,28 @@ int ClusterManager::establishForwardConnection(const std::string& agentId,
     // (2) 在通配地址上 bind 会把回调端口短暂暴露给整个网络，
     //     任何能访问该端口的攻击者都可抢在 Agent 之前连上劫持隧道。
     const bool reverseTunnelAvailable =
-        !connectBackHost.empty() && !isWildcardAddress(connectBackHost) &&
-        !expectedPeerIp.empty();
+        !connectBackHost.empty() && !isWildcardAddress(connectBackHost) && !expectedPeerIp.empty();
 
     if (!reverseTunnelAvailable) {
       LOG_WARN("Skip reverse tunnel for agent " + agentId +
                ": cannot determine non-wildcard callback address"
-               " (connectBackHost=" + connectBackHost +
-               ", peerIp=" + expectedPeerIp + "), fallback=direct_connect");
+               " (connectBackHost=" +
+               connectBackHost + ", peerIp=" + expectedPeerIp + "), fallback=direct_connect");
     }
 
-    const int configuredRange =
-        reverseTunnelPortEnd_ - reverseTunnelPortStart_ + 1;
+    const int configuredRange = reverseTunnelPortEnd_ - reverseTunnelPortStart_ + 1;
     const int portRangeSize = configuredRange > 0 ? configuredRange : 1;
-    const int maxAttempts =
-        reverseTunnelRetries_ > 0 ? reverseTunnelRetries_ : 1;
+    const int maxAttempts = reverseTunnelRetries_ > 0 ? reverseTunnelRetries_ : 1;
     bool reverseTunnelEstablished = false;
     std::string lastReverseFailure = "unknown";
 
-    for (int attempt = 1;
-         reverseTunnelAvailable && attempt <= maxAttempts; ++attempt) {
-      if (cancelled && *cancelled) return -1;
+    for (int attempt = 1; reverseTunnelAvailable && attempt <= maxAttempts; ++attempt) {
+      if (cancelled != nullptr && *cancelled) return -1;
       const unsigned sequence = reverseTunnelPortCursor_.fetch_add(1);
       // 无符号算术自动处理回绕；portRangeSize 已确保 > 0。
-      const unsigned offset =
-          (sequence - static_cast<unsigned>(reverseTunnelPortStart_)) %
-          static_cast<unsigned>(portRangeSize);
-      const int preferredPort =
-          reverseTunnelPortStart_ + static_cast<int>(offset);
+      const unsigned offset = (sequence - static_cast<unsigned>(reverseTunnelPortStart_)) %
+                              static_cast<unsigned>(portRangeSize);
+      const int preferredPort = reverseTunnelPortStart_ + static_cast<int>(offset);
 
       // bindHost 已确保非通配（reverseTunnelAvailable 校验过）
       const std::string& bindHost = connectBackHost;
@@ -2011,9 +1937,8 @@ int ClusterManager::establishForwardConnection(const std::string& agentId,
       if (listenFd < 0) {
         lastReverseFailure = "listener_bind_failed";
         LOG_WARN("Reverse tunnel attempt " + std::to_string(attempt) + "/" +
-                 std::to_string(maxAttempts) +
-                 " failed to bind callback listener for agent " + agentId +
-                 " on port " + std::to_string(preferredPort));
+                 std::to_string(maxAttempts) + " failed to bind callback listener for agent " +
+                 agentId + " on port " + std::to_string(preferredPort));
         continue;
       }
 
@@ -2024,8 +1949,8 @@ int ClusterManager::establishForwardConnection(const std::string& agentId,
         lastReverseFailure = "secure_material_generation_failed";
         LOG_WARN("Reverse tunnel attempt " + std::to_string(attempt) + "/" +
                  std::to_string(maxAttempts) +
-                 " failed to generate secure callback material for agent " +
-                 agentId + ", requestId=" + requestId);
+                 " failed to generate secure callback material for agent " + agentId +
+                 ", requestId=" + requestId);
         closeSocket(listenFd);
         continue;
       }
@@ -2038,30 +1963,27 @@ int ClusterManager::establishForwardConnection(const std::string& agentId,
       forwardReq["connectBackHost"] = connectBackHost;
       forwardReq["callbackToken"] = callbackToken;
       forwardReq["ts"] = std::chrono::duration_cast<std::chrono::seconds>(
-                              std::chrono::system_clock::now().time_since_epoch())
-                              .count();
+                             std::chrono::system_clock::now().time_since_epoch())
+                             .count();
       forwardReq["nonce"] = forwardNonce;
 
       std::string securePayload;
-      if (!buildSecurePayload(forwardReq.dump(), agent->authToken,
-                              securePayload)) {
+      if (!buildSecurePayload(forwardReq.dump(), agent->authToken, securePayload)) {
         lastReverseFailure = "secure_payload_build_failed";
         LOG_WARN("Reverse tunnel attempt " + std::to_string(attempt) + "/" +
-                 std::to_string(maxAttempts) +
-                 " failed to encrypt FORWARD_REQUEST for agent " + agentId +
-                 ", requestId=" + requestId);
+                 std::to_string(maxAttempts) + " failed to encrypt FORWARD_REQUEST for agent " +
+                 agentId + ", requestId=" + requestId);
         closeSocket(listenFd);
         continue;
       }
 
-      const AgentMessage request = AgentMessage::create(
-          AgentMessageType::FORWARD_REQUEST, securePayload);
+      const AgentMessage request =
+          AgentMessage::create(AgentMessageType::FORWARD_REQUEST, securePayload);
       if (!controlConn->sendMessage(request)) {
         lastReverseFailure = "send_forward_request_failed";
         LOG_WARN("Reverse tunnel attempt " + std::to_string(attempt) + "/" +
-                 std::to_string(maxAttempts) +
-                 " failed to send FORWARD_REQUEST for agent " + agentId +
-                 ", requestId=" + requestId +
+                 std::to_string(maxAttempts) + " failed to send FORWARD_REQUEST for agent " +
+                 agentId + ", requestId=" + requestId +
                  ", callbackPort=" + std::to_string(connectBackPort));
         closeSocket(listenFd);
         continue;
@@ -2069,42 +1991,42 @@ int ClusterManager::establishForwardConnection(const std::string& agentId,
 
       // 在认证超时窗口内循环 accept：跳过/关闭 token 校验失败的连接，
       // 直到拿到合法回拨连接或超时，避免被抢占连接直接浪费一次尝试。
-      const auto acceptDeadline =
-          std::chrono::steady_clock::now() +
-          std::chrono::milliseconds(reverseTunnelAcceptTimeoutMs_);
+      const auto acceptDeadline = std::chrono::steady_clock::now() +
+                                  std::chrono::milliseconds(reverseTunnelAcceptTimeoutMs_);
       int tunnelFd = -1;
       std::string tunnelPeerIp;
 
       while (tunnelFd < 0) {
         const auto now = std::chrono::steady_clock::now();
         const int remainingMs = static_cast<int>(
-            std::chrono::duration_cast<std::chrono::milliseconds>(
-                acceptDeadline - now)
-                .count());
+            std::chrono::duration_cast<std::chrono::milliseconds>(acceptDeadline - now).count());
         if (remainingMs <= 0) {
           lastReverseFailure = "accept_timeout";
           LOG_WARN("Reverse tunnel attempt " + std::to_string(attempt) + "/" +
-                   std::to_string(maxAttempts) + " timed out for agent " +
-                   agentId + ", requestId=" + requestId + ", callbackPort=" +
-                   std::to_string(connectBackPort) + ", timeoutMs=" +
-                   std::to_string(reverseTunnelAcceptTimeoutMs_));
+                   std::to_string(maxAttempts) + " timed out for agent " + agentId +
+                   ", requestId=" + requestId +
+                   ", callbackPort=" + std::to_string(connectBackPort) +
+                   ", timeoutMs=" + std::to_string(reverseTunnelAcceptTimeoutMs_));
           break;
         }
 
-        struct pollfd pfd{listenFd, POLLIN, 0};
-        if (cancelled && *cancelled) {
+        struct pollfd pfd {
+          listenFd, POLLIN, 0
+        };
+        if (cancelled != nullptr && *cancelled) {
           closeSocket(listenFd);
           return -1;
         }
-        const int pollRet = poll(&pfd, 1, cancelled ? std::min(100, remainingMs) : remainingMs);
-        if (pollRet == 0 && cancelled) continue;
+        const int pollRet =
+            poll(&pfd, 1, cancelled != nullptr ? std::min(100, remainingMs) : remainingMs);
+        if (pollRet == 0 && cancelled != nullptr) continue;
         if (pollRet == 0) {
           lastReverseFailure = "accept_timeout";
           LOG_WARN("Reverse tunnel attempt " + std::to_string(attempt) + "/" +
-                   std::to_string(maxAttempts) + " timed out for agent " +
-                   agentId + ", requestId=" + requestId + ", callbackPort=" +
-                   std::to_string(connectBackPort) + ", timeoutMs=" +
-                   std::to_string(reverseTunnelAcceptTimeoutMs_));
+                   std::to_string(maxAttempts) + " timed out for agent " + agentId +
+                   ", requestId=" + requestId +
+                   ", callbackPort=" + std::to_string(connectBackPort) +
+                   ", timeoutMs=" + std::to_string(reverseTunnelAcceptTimeoutMs_));
           break;
         }
         if (pollRet < 0) {
@@ -2113,10 +2035,9 @@ int ClusterManager::establishForwardConnection(const std::string& agentId,
           }
           lastReverseFailure = "accept_poll_failed";
           LOG_WARN("Reverse tunnel attempt " + std::to_string(attempt) + "/" +
-                   std::to_string(maxAttempts) + " poll failed for agent " +
-                   agentId + ", requestId=" + requestId +
-                   ", callbackPort=" + std::to_string(connectBackPort) +
-                   ", error=" + std::string(strerror(errno)));
+                   std::to_string(maxAttempts) + " poll failed for agent " + agentId +
+                   ", requestId=" + requestId + ", callbackPort=" +
+                   std::to_string(connectBackPort) + ", error=" + std::string(strerror(errno)));
           break;
         }
         if ((pfd.revents & POLLIN) == 0) {
@@ -2128,53 +2049,49 @@ int ClusterManager::establishForwardConnection(const std::string& agentId,
         struct sockaddr_storage tunnelPeer;
         socklen_t tunnelPeerLen = sizeof(tunnelPeer);
         memset(&tunnelPeer, 0, sizeof(tunnelPeer));
-        int candidateFd =
-            accept4(listenFd, reinterpret_cast<struct sockaddr*>(&tunnelPeer),
-                    &tunnelPeerLen, SOCK_CLOEXEC);
+        int candidateFd = accept4(listenFd, reinterpret_cast<struct sockaddr*>(&tunnelPeer),
+                                  &tunnelPeerLen, SOCK_CLOEXEC);
         if (candidateFd < 0) {
           if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
             continue;
           }
           lastReverseFailure = "accept_failed";
           LOG_WARN("Reverse tunnel attempt " + std::to_string(attempt) + "/" +
-                   std::to_string(maxAttempts) + " accept failed for agent " +
-                   agentId + ", requestId=" + requestId +
-                   ", callbackPort=" + std::to_string(connectBackPort) +
-                   ", error=" + std::string(strerror(errno)));
+                   std::to_string(maxAttempts) + " accept failed for agent " + agentId +
+                   ", requestId=" + requestId + ", callbackPort=" +
+                   std::to_string(connectBackPort) + ", error=" + std::string(strerror(errno)));
           break;
         }
 
-        const std::string actualPeerIp = sockaddrToIp(
-            reinterpret_cast<struct sockaddr*>(&tunnelPeer));
+        const std::string actualPeerIp =
+            sockaddrToIp(reinterpret_cast<struct sockaddr*>(&tunnelPeer));
         setNonBlocking(candidateFd);
-        if (!expectedPeerIp.empty() && !actualPeerIp.empty() &&
-            actualPeerIp != expectedPeerIp) {
+        if (!expectedPeerIp.empty() && !actualPeerIp.empty() && actualPeerIp != expectedPeerIp) {
           LOG_WARN("Reverse tunnel peer IP mismatch for agent " + agentId +
-                   ", requestId=" + requestId + ", callbackPeer=" +
-                   actualPeerIp + ", controlPeer=" + expectedPeerIp +
+                   ", requestId=" + requestId + ", callbackPeer=" + actualPeerIp +
+                   ", controlPeer=" + expectedPeerIp +
                    "; falling back to callback token validation");
         }
 
         nlohmann::json callbackAuth;
-        if (!receiveFramedJson(candidateFd, kCallbackAuthTimeoutMs,
-                               callbackAuth)) {
-          LOG_ERROR("Reverse tunnel rejected: missing callback auth frame "
-                    "for agent " +
-                    agentId + ", requestId=" + requestId);
+        if (!receiveFramedJson(candidateFd, kCallbackAuthTimeoutMs, callbackAuth)) {
+          LOG_ERROR(
+              "Reverse tunnel rejected: missing callback auth frame "
+              "for agent " +
+              agentId + ", requestId=" + requestId);
           closeSocket(candidateFd);
           lastReverseFailure = "callback_auth_missing";
           continue;
         }
 
-        const std::string authRequestId =
-            trimString(callbackAuth.value("requestId", ""));
-        const std::string authCallbackToken =
-            trimString(callbackAuth.value("callbackToken", ""));
+        const std::string authRequestId = trimString(callbackAuth.value("requestId", ""));
+        const std::string authCallbackToken = trimString(callbackAuth.value("callbackToken", ""));
         if (!timingSafeEqual(authRequestId, requestId) ||
             !timingSafeEqual(authCallbackToken, callbackToken)) {
-          LOG_ERROR("Reverse tunnel rejected: invalid callback auth for "
-                    "agent " +
-                    agentId + ", requestId=" + requestId);
+          LOG_ERROR(
+              "Reverse tunnel rejected: invalid callback auth for "
+              "agent " +
+              agentId + ", requestId=" + requestId);
           closeSocket(candidateFd);
           lastReverseFailure = "callback_auth_invalid";
           continue;
@@ -2187,12 +2104,10 @@ int ClusterManager::establishForwardConnection(const std::string& agentId,
       if (tunnelFd >= 0) {
         setTcpNoDelay(tunnelFd);
         closeSocket(listenFd);
-        LOG_INFO("Reverse tunnel established for agent " + agentId +
-                 ", requestId=" + requestId +
+        LOG_INFO("Reverse tunnel established for agent " + agentId + ", requestId=" + requestId +
                  ", attempt=" + std::to_string(attempt) +
                  ", callbackPort=" + std::to_string(connectBackPort) +
-                 ", targetPort=" + std::to_string(targetPort) +
-                 ", peer=" + tunnelPeerIp);
+                 ", targetPort=" + std::to_string(targetPort) + ", peer=" + tunnelPeerIp);
         return tunnelFd;
       }
 
@@ -2201,13 +2116,13 @@ int ClusterManager::establishForwardConnection(const std::string& agentId,
 
     if (!reverseTunnelEstablished && reverseTunnelAvailable) {
       LOG_WARN("Reverse tunnel exhausted for agent " + agentId +
-               ", retries=" + std::to_string(maxAttempts) + ", lastFailure=" +
-               lastReverseFailure + ", fallback=direct_connect");
+               ", retries=" + std::to_string(maxAttempts) + ", lastFailure=" + lastReverseFailure +
+               ", fallback=direct_connect");
     }
   }
 
   // 回退到直连模式（兼容无 NAT 场景）
-  if (cancelled && *cancelled) return -1;
+  if (cancelled != nullptr && *cancelled) return -1;
   const std::string targetIp = agent->ipAddress;
   if (targetIp.empty()) {
     LOG_ERROR("Agent has no IP address for direct connect: " + agentId);
@@ -2216,14 +2131,13 @@ int ClusterManager::establishForwardConnection(const std::string& agentId,
 
   int sockFd = connectTcpWithTimeout(targetIp, targetPort, kConnectTimeoutMs);
   if (sockFd < 0) {
-    LOG_ERROR("Failed to establish direct forward connection to " + agentId +
-              " (" + targetIp + ":" + std::to_string(targetPort) + ")");
+    LOG_ERROR("Failed to establish direct forward connection to " + agentId + " (" + targetIp +
+              ":" + std::to_string(targetPort) + ")");
     return -1;
   }
 
-  LOG_INFO("Direct forward connection established to agent " + agentId +
-           " at " + targetIp + ":" + std::to_string(targetPort) +
-           ", fd=" + std::to_string(sockFd));
+  LOG_INFO("Direct forward connection established to agent " + agentId + " at " + targetIp + ":" +
+           std::to_string(targetPort) + ", fd=" + std::to_string(sockFd));
   return sockFd;
 }
 
@@ -2233,21 +2147,16 @@ int ClusterManager::onRead() {
   return 0;
 }
 
-void ClusterManager::onError() {
-  LOG_ERROR("ClusterManager error on listen socket");
-}
+void ClusterManager::onError() { LOG_ERROR("ClusterManager error on listen socket"); }
 
-void ClusterManager::onClose() {
-  LOG_INFO("ClusterManager listen socket closed");
-}
+void ClusterManager::onClose() { LOG_INFO("ClusterManager listen socket closed"); }
 
 void ClusterManager::acceptConnection() {
   while (true) {
     struct sockaddr_storage clientAddr;
     socklen_t addrLen = sizeof(clientAddr);
-    int clientFd =
-        accept4(listenFd_, reinterpret_cast<struct sockaddr*>(&clientAddr),
-                &addrLen, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    int clientFd = accept4(listenFd_, reinterpret_cast<struct sockaddr*>(&clientAddr), &addrLen,
+                           SOCK_NONBLOCK | SOCK_CLOEXEC);
     if (clientFd < 0) {
       if (errno == EINTR) {
         continue;
@@ -2292,8 +2201,7 @@ void ClusterManager::acceptConnection() {
     }
 
     if (eventLoop != nullptr) {
-      eventLoop->addHandler(
-          clientFd, EventType::READ | EventType::ERROR | EventType::HUP, conn);
+      eventLoop->addHandler(clientFd, EventType::READ | EventType::ERROR | EventType::HUP, conn);
     }
 
     {
@@ -2386,7 +2294,7 @@ bool ClusterManager::loadAgentTokens(const std::string& configPath) {
   bool inAgentSection = false;
   auto saveSection = [&] {
     if (!inAgentSection) return true;
-    return currentConfig.isValid() && !loadedTokens.count(currentConfig.agentId) &&
+    return currentConfig.isValid() && loadedTokens.count(currentConfig.agentId) == 0 &&
            loadedConfigs.emplace(currentConfig.agentId, currentConfig).second;
   };
 
@@ -2475,8 +2383,8 @@ bool ClusterManager::loadAgentTokens(const std::string& configPath) {
   }
 
   const size_t totalConfigsTotal = totalConfigs + totalSimple;
-  LOG_INFO("Loaded " + std::to_string(totalConfigs) +
-           " agent configs (with IP) and " + std::to_string(totalSimple) +
+  LOG_INFO("Loaded " + std::to_string(totalConfigs) + " agent configs (with IP) and " +
+           std::to_string(totalSimple) +
            " simple tokens, total: " + std::to_string(totalConfigsTotal));
 
   return true;
@@ -2487,8 +2395,7 @@ void ClusterManager::setAgentTokenFilePath(const std::string& path) {
   agentTokenFilePath_ = path;
 }
 
-void ClusterManager::upsertAgentToken(const std::string& agentId,
-                                      const std::string& token) {
+void ClusterManager::upsertAgentToken(const std::string& agentId, const std::string& token) {
   if (agentId.empty() || token.empty()) {
     return;
   }
@@ -2517,22 +2424,20 @@ std::string ClusterManager::getAdminToken() const {
   return adminToken_;
 }
 
-bool ClusterManager::validateAndRememberAdminNonce(const std::string& nonce,
-                                                   int ttlSeconds) {
+bool ClusterManager::validateAndRememberAdminNonce(const std::string& nonce, int ttlSeconds) {
   std::lock_guard<std::mutex> lock(mutex_);
   return validateAndRememberNonce(adminNonces_, nonce, ttlSeconds);
 }
 
-bool ClusterManager::validateAndRememberRegisterNonce(
-    const std::string& agentId, const std::string& nonce, int ttlSeconds) {
+bool ClusterManager::validateAndRememberRegisterNonce(const std::string& agentId,
+                                                      const std::string& nonce, int ttlSeconds) {
   const std::string trimmedAgentId = trimString(agentId);
   if (trimmedAgentId.empty()) {
     return false;
   }
 
   std::lock_guard<std::mutex> lock(mutex_);
-  return validateAndRememberNonce(registerNonces_,
-                                  trimmedAgentId + ":" + trimString(nonce),
+  return validateAndRememberNonce(registerNonces_, trimmedAgentId + ":" + trimString(nonce),
                                   ttlSeconds);
 }
 
@@ -2545,9 +2450,9 @@ void ClusterManager::checkAgentHealth() {
     std::vector<std::string> toRemove;
 
     for (const auto& pair : agents_) {
-      auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
-                         now - pair.second->lastHeartbeat)
-                         .count();
+      auto elapsed =
+          std::chrono::duration_cast<std::chrono::seconds>(now - pair.second->lastHeartbeat)
+              .count();
 
       if (elapsed > 90) {  // 90秒超时
         LOG_WARN("Agent heartbeat timeout: " + pair.first);
@@ -2580,17 +2485,12 @@ void ClusterManager::checkAgentHealth() {
     std::vector<int> stalePendingFds;
     for (const auto& pair : pendingConnections_) {
       auto sinceIt = pendingSince_.find(pair.first);
-      const auto since =
-          (sinceIt != pendingSince_.end()) ? sinceIt->second : now;
-      const auto ageSeconds = std::chrono::duration_cast<std::chrono::seconds>(
-                                  now - since)
-                                  .count();
-      const bool handshaking =
-          pair.second && pair.second->isTlsHandshaking();
+      const auto since = (sinceIt != pendingSince_.end()) ? sinceIt->second : now;
+      const auto ageSeconds = std::chrono::duration_cast<std::chrono::seconds>(now - since).count();
+      const bool handshaking = pair.second && pair.second->isTlsHandshaking();
       if ((handshaking && ageSeconds > kTlsHandshakeTimeoutSeconds) ||
           ageSeconds > kPendingRegisterTimeoutSeconds) {
-        LOG_WARN(std::string("Closing stale pending connection, fd=") +
-                 std::to_string(pair.first) +
+        LOG_WARN(std::string("Closing stale pending connection, fd=") + std::to_string(pair.first) +
                  ", handshaking=" + (handshaking ? "true" : "false") +
                  ", ageSeconds=" + std::to_string(ageSeconds));
         stalePendingFds.push_back(pair.first);

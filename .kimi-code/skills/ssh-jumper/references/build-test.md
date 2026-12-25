@@ -40,8 +40,8 @@ ctest --test-dir build --output-on-failure   # 全量
 - 功能测试:`test_integration.cpp`(注册/多 Agent/错误 token)、`test_mtls.cpp`(mTLS 注册成功/无证书失败)、`test_e2e_ssh.cpp`(本机临时 sshd 的端到端会话 + NAT 回拨链路)
 - 功能测试环境:`func_tests/test_env.h` 生成测试 CA + CA 签发的服务端/客户端证书(SAN 含 DNS:localhost, IP:127.0.0.1)
 - `ci.yml` 按推送中的提交去重，调用 `test-commit.yml`。Debug、Release、ASan（含泄漏检查）、TSan 均使用 Folly 并执行完整 CTest，检查跳过和漏注册，上传 JUnit 报告。`release-perf` 单独用 `bash tests/perf/run.sh compare` 对比当前提交和第一父提交的 Folly Release 性能。开启 `BUILD_BENCHMARKS` 会同时构建 `ssh_jump_perf_bench` 和 `ssh_jump_load`。
-- 缓存 Folly 时，`scripts/install_folly.sh --ensure-deps` 确保新运行器仍安装系统依赖。Docker E2E 独立执行。clang-tidy 和 clang-format 仅提示。
-- 提交前建议:`clang-tidy -p build src/*.cpp`(需 `CMAKE_EXPORT_COMPILE_COMMANDS=ON`)
+- 缓存 Folly 时，`scripts/install_folly.sh --ensure-deps` 确保新运行器仍安装系统依赖。Docker E2E 独立执行。格式检查与静态分析分别报告，任一失败都会阻断 CI。
+- 按 `docs/performance.md` 的命令运行 LLVM 14。clang-format 覆盖自有源码和测试，clang-tidy 对生产源码及其引用的项目头文件启用警告即错误。显式启用 `ENABLE_CLANG_TIDY` 时，缺少工具会导致配置失败。
 - 微基准:`tests/benchmark_forward_executor.cpp`(`-DBUILD_BENCHMARKS=ON`);Folly Release 单版测试用 `./docker/perf-compare.sh`
 
 ## 产物

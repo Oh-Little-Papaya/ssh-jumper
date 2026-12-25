@@ -25,30 +25,30 @@ namespace fs = std::filesystem;
 // 超时清理回调（测试入口可注册，用于在超时后终止子进程）
 inline std::function<void()> g_timeoutCleanup;
 inline void setFuncTestTimeoutCleanup(std::function<void()> cleanup) {
-    g_timeoutCleanup = std::move(cleanup);
+  g_timeoutCleanup = std::move(cleanup);
 }
 
 // 在独立线程中运行测试函数，并施加超时
 inline void runTestWithTimeout(std::function<void()> fn, int timeoutSeconds) {
-    auto future = std::async(std::launch::async, [fn]() {
-        try {
-            fn();
-        } catch (const std::exception& e) {
-            FAIL("Test threw exception: " << e.what());
-        } catch (...) {
-            FAIL("Test threw unknown exception");
-        }
-    });
-
-    if (future.wait_for(std::chrono::seconds(timeoutSeconds)) == std::future_status::timeout) {
-        if (g_timeoutCleanup) {
-            g_timeoutCleanup();
-        }
-        // 给清理一点时间后结束等待
-        future.wait_for(std::chrono::seconds(5));
-        FAIL("Test timed out after " << timeoutSeconds << " seconds");
+  auto future = std::async(std::launch::async, [fn]() {
+    try {
+      fn();
+    } catch (const std::exception& e) {
+      FAIL("Test threw exception: " << e.what());
+    } catch (...) {
+      FAIL("Test threw unknown exception");
     }
-    future.get();
+  });
+
+  if (future.wait_for(std::chrono::seconds(timeoutSeconds)) == std::future_status::timeout) {
+    if (g_timeoutCleanup) {
+      g_timeoutCleanup();
+    }
+    // 给清理一点时间后结束等待
+    future.wait_for(std::chrono::seconds(5));
+    FAIL("Test timed out after " << timeoutSeconds << " seconds");
+  }
+  future.get();
 }
 
 // 断言宏（映射到 Catch2 REQUIRE）
@@ -61,13 +61,12 @@ inline void runTestWithTimeout(std::function<void()> fn, int timeoutSeconds) {
 
 // 功能测试注册宏（带超时）
 // category 作为测试名前缀，避免 Catch2 对 tag 首字符的限制
-#define FUNC_TEST_WITH_TIMEOUT(name, category, timeout_sec) \
-    void func_test_##name();                                \
-    TEST_CASE(category "/" #name)                           \
-    {                                                       \
-        runTestWithTimeout([]() { func_test_##name(); }, timeout_sec); \
-    }                                                       \
-    void func_test_##name()
+#define FUNC_TEST_WITH_TIMEOUT(name, category, timeout_sec)        \
+  void func_test_##name();                                         \
+  TEST_CASE(category "/" #name) {                                  \
+    runTestWithTimeout([]() { func_test_##name(); }, timeout_sec); \
+  }                                                                \
+  void func_test_##name()
 
 #define FUNC_TEST(name, category) FUNC_TEST_WITH_TIMEOUT(name, category, 30)
 

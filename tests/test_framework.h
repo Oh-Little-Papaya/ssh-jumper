@@ -21,47 +21,46 @@ namespace fs = std::filesystem;
 
 // RAII 临时目录助手
 class TempDirectory {
-public:
-    TempDirectory() {
-        std::random_device rd;
-        std::mt19937 gen(rd());
-        std::uniform_int_distribution<uint64_t> dis;
+ public:
+  TempDirectory() {
+    std::random_device rd;
+    std::mt19937 gen(rd());
+    std::uniform_int_distribution<uint64_t> dis;
 
-        for (int attempt = 0; attempt < 10; ++attempt) {
-            std::stringstream ss;
-            ss << "/tmp/sshjump_test_"
-               << std::chrono::duration_cast<std::chrono::nanoseconds>(
-                      std::chrono::steady_clock::now().time_since_epoch()).count()
-               << "_" << dis(gen);
-            path_ = ss.str();
-            std::error_code ec;
-            if (fs::create_directories(path_, ec)) {
-                return;
-            }
-        }
-        throw std::runtime_error("Failed to create temporary directory");
+    for (int attempt = 0; attempt < 10; ++attempt) {
+      std::stringstream ss;
+      ss << "/tmp/sshjump_test_"
+         << std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count()
+         << "_" << dis(gen);
+      path_ = ss.str();
+      std::error_code ec;
+      if (fs::create_directories(path_, ec)) {
+        return;
+      }
     }
+    throw std::runtime_error("Failed to create temporary directory");
+  }
 
-    ~TempDirectory() {
-        if (!path_.empty()) {
-            std::error_code ec;
-            fs::remove_all(path_, ec);
-        }
+  ~TempDirectory() {
+    if (!path_.empty()) {
+      std::error_code ec;
+      fs::remove_all(path_, ec);
     }
+  }
 
-    const std::string& path() const { return path_; }
+  const std::string& path() const { return path_; }
 
-    std::string filePath(const std::string& name) const {
-        return (fs::path(path_) / name).string();
-    }
+  std::string filePath(const std::string& name) const { return (fs::path(path_) / name).string(); }
 
-    TempDirectory(const TempDirectory&) = delete;
-    TempDirectory& operator=(const TempDirectory&) = delete;
-    TempDirectory(TempDirectory&&) = delete;
-    TempDirectory& operator=(TempDirectory&&) = delete;
+  TempDirectory(const TempDirectory&) = delete;
+  TempDirectory& operator=(const TempDirectory&) = delete;
+  TempDirectory(TempDirectory&&) = delete;
+  TempDirectory& operator=(TempDirectory&&) = delete;
 
-private:
-    std::string path_;
+ private:
+  std::string path_;
 };
 
 // 断言宏（映射到 Catch2 REQUIRE）
@@ -74,21 +73,15 @@ private:
 
 // 测试注册宏（保持原有签名，内部转发到 Catch2 TEST_CASE）
 // category 作为测试名前缀，避免 Catch2 对 tag 首字符的限制
-#define TEST(name, category)            \
-    bool test_##name();                 \
-    TEST_CASE(category "/" #name)       \
-    {                                   \
-        REQUIRE(test_##name());         \
-    }                                   \
-    bool test_##name()
+#define TEST(name, category)                                \
+  bool test_##name();                                       \
+  TEST_CASE(category "/" #name) { REQUIRE(test_##name()); } \
+  bool test_##name()
 
 // 禁用测试：使用 Catch2 隐藏标签 `[.]`
-#define TEST_DISABLED(name, category)              \
-    bool test_##name();                            \
-    TEST_CASE(category "/" #name, "[.]")          \
-    {                                              \
-        REQUIRE(test_##name());                    \
-    }                                              \
-    bool test_##name()
+#define TEST_DISABLED(name, category)                              \
+  bool test_##name();                                              \
+  TEST_CASE(category "/" #name, "[.]") { REQUIRE(test_##name()); } \
+  bool test_##name()
 
 #endif  // TEST_FRAMEWORK_H

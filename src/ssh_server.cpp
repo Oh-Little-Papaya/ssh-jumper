@@ -60,8 +60,7 @@ int resolveAuthMethodsMask(const std::string& rawMethods) {
 ConnectionRateLimiter::ConnectionRateLimiter(int maxConnectionsPerMinute)
     : maxConnectionsPerMinute_(std::max(0, maxConnectionsPerMinute)) {}
 
-void ConnectionRateLimiter::setMaxConnectionsPerMinute(
-    int maxConnectionsPerMinute) {
+void ConnectionRateLimiter::setMaxConnectionsPerMinute(int maxConnectionsPerMinute) {
   std::lock_guard<std::mutex> lock(mutex_);
   maxConnectionsPerMinute_ = std::max(0, maxConnectionsPerMinute);
 }
@@ -79,13 +78,11 @@ bool ConnectionRateLimiter::checkAndRecord(const std::string& clientIp) {
 
   // 移除一分钟前的记录
   auto oneMinuteAgo = now - std::chrono::seconds(60);
-  times.erase(
-      std::remove_if(
-          times.begin(), times.end(),
-          [&oneMinuteAgo](const std::chrono::steady_clock::time_point& tp) {
-            return tp < oneMinuteAgo;
-          }),
-      times.end());
+  times.erase(std::remove_if(times.begin(), times.end(),
+                             [&oneMinuteAgo](const std::chrono::steady_clock::time_point& tp) {
+                               return tp < oneMinuteAgo;
+                             }),
+              times.end());
 
   // 检查是否超过限制
   if (static_cast<int>(times.size()) >= maxConnectionsPerMinute_) {
@@ -102,17 +99,14 @@ bool ConnectionRateLimiter::checkAndRecord(const std::string& clientIp) {
 void ConnectionRateLimiter::cleanup() {
   std::lock_guard<std::mutex> lock(mutex_);
 
-  auto oneMinuteAgo =
-      std::chrono::steady_clock::now() - std::chrono::seconds(60);
+  auto oneMinuteAgo = std::chrono::steady_clock::now() - std::chrono::seconds(60);
   for (auto it = connections_.begin(); it != connections_.end();) {
     auto& times = it->second;
-    times.erase(
-        std::remove_if(
-            times.begin(), times.end(),
-            [&oneMinuteAgo](const std::chrono::steady_clock::time_point& tp) {
-              return tp < oneMinuteAgo;
-            }),
-        times.end());
+    times.erase(std::remove_if(times.begin(), times.end(),
+                               [&oneMinuteAgo](const std::chrono::steady_clock::time_point& tp) {
+                                 return tp < oneMinuteAgo;
+                               }),
+                times.end());
     if (times.empty()) {
       it = connections_.erase(it);
     } else {
@@ -132,11 +126,10 @@ void AuthFailureTracker::recordFailure(const std::string& clientIp) {
   info.count++;
 
   if (info.count >= MAX_FAILURES) {
-    info.blockedUntil = std::chrono::steady_clock::now() +
-                        std::chrono::seconds(BLOCK_DURATION_SECONDS);
-    LOG_WARN("IP " + clientIp + " blocked for " +
-             std::to_string(BLOCK_DURATION_SECONDS) + " seconds due to " +
-             std::to_string(info.count) + " failed auth attempts");
+    info.blockedUntil =
+        std::chrono::steady_clock::now() + std::chrono::seconds(BLOCK_DURATION_SECONDS);
+    LOG_WARN("IP " + clientIp + " blocked for " + std::to_string(BLOCK_DURATION_SECONDS) +
+             " seconds due to " + std::to_string(info.count) + " failed auth attempts");
   }
 }
 
@@ -187,7 +180,7 @@ ConnectionPool::ConnectionPool(size_t maxSize) : maxSize_(maxSize) {}
 ConnectionPool::~ConnectionPool() { closeAll(); }
 
 bool ConnectionPool::addConnection(const std::string& id,
-                                   std::shared_ptr<SSHConnection> conn) {
+                                   const std::shared_ptr<SSHConnection>& conn) {
   std::unique_lock<std::mutex> lock(mutex_);
 
   // 检查是否超过最大连接数
@@ -197,13 +190,11 @@ bool ConnectionPool::addConnection(const std::string& id,
   }
 
   connections_[id] = conn;
-  LOG_INFO("Connection added to pool, id=" + id +
-           ", total=" + std::to_string(connections_.size()));
+  LOG_INFO("Connection added to pool, id=" + id + ", total=" + std::to_string(connections_.size()));
   return true;
 }
 
-std::shared_ptr<SSHConnection> ConnectionPool::getConnection(
-    const std::string& id) {
+std::shared_ptr<SSHConnection> ConnectionPool::getConnection(const std::string& id) {
   std::unique_lock<std::mutex> lock(mutex_);
 
   auto it = connections_.find(id);
@@ -233,7 +224,7 @@ void ConnectionPool::closeAll() {
     for (auto& pair : connections_) {
       auto conn = pair.second.lock();
       if (conn) {
-        conns.push_back(conn);
+        conns.push_back(std::move(conn));
       }
     }
     connections_.clear();
@@ -253,7 +244,7 @@ SSHConnection::SSHConnection(ssh_session session, SSHServer* server, std::string
 
 SSHConnection::~SSHConnection() {
   interactive_.reset();
-  if (channel_) {
+  if (channel_ != nullptr) {
     ssh_channel_close(channel_);
     ssh_channel_free(channel_);
   }
@@ -264,7 +255,7 @@ SSHConnection::~SSHConnection() {
 
 void SSHConnection::activity(size_t bytes) {
   activity_ = Clock::now();
-  if (bytes) server_->addBytes(bytes);
+  if (bytes != 0) server_->addBytes(bytes);
 }
 
 bool SSHConnection::advance(Interest& io) {
@@ -299,13 +290,15 @@ bool SSHConnection::advance(Interest& io) {
   }
   if (handshakeComplete_ && !interactive_) {
     const bool wasAuthenticated = authenticated_;
-    if (ssh_execute_message_callbacks(session_) != SSH_OK || !ssh_is_connected(session_)) return false;
-    if (!wasAuthenticated && authenticated_)
+    if (ssh_execute_message_callbacks(session_) != SSH_OK || ssh_is_connected(session_) == 0) {
+      return false;
+    }
+    if (!wasAuthenticated && authenticated_) {
       deadline_ = Clock::now() + std::chrono::seconds(kSessionRequestTimeoutSeconds);
-    if (authenticated_ && interactiveSessionRequested_ && channel_) {
+    }
+    if (authenticated_ && interactiveSessionRequested_ && channel_ != nullptr) {
       activity();
       interactive_ = std::make_unique<InteractiveSession>(*this, *server_, rawCommand_);
-
     }
   }
   bool wantRead = true;
@@ -313,7 +306,8 @@ bool SSHConnection::advance(Interest& io) {
     if (!interactive_->advance(io, wantRead)) return false;
     if (!readyReported_) {
       readyReported_ = true;
-      server_->observeReady(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - accepted_).count());
+      server_->observeReady(
+          std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - accepted_).count());
     }
     deadline_ = activity_ + std::chrono::seconds(server_->settings().idleTimeout);
     if (Clock::now() >= deadline_) {
@@ -322,45 +316,43 @@ bool SSHConnection::advance(Interest& io) {
     }
   }
   io.deadline = std::min(io.deadline, deadline_);
-  uint32_t events = wantRead ? EPOLLIN : 0u;
-  if (ssh_get_poll_flags(session_) & SSH_WRITE_PENDING) events |= EPOLLOUT;
+  uint32_t events = wantRead ? EPOLLIN : 0U;
+  if ((ssh_get_poll_flags(session_) & SSH_WRITE_PENDING) != 0) events |= EPOLLOUT;
   io.watch(ssh_get_fd(session_), events);
   return true;
 }
 
-int SSHConnection::onAuthPassword(ssh_session session, const char* user,
-                                  const char* password, void* userdata) {
+int SSHConnection::onAuthPassword(ssh_session session, const char* user, const char* password,
+                                  void* userdata) {
   (void)session;
   auto* self = static_cast<SSHConnection*>(userdata);
-  if (!self) {
+  if (self == nullptr) {
     return SSH_AUTH_DENIED;
   }
   return self->handleAuthPassword(user, password);
 }
 
-int SSHConnection::onAuthPublickey(ssh_session session, const char* user,
-                                   ssh_key pubkey, char signatureState,
-                                   void* userdata) {
+int SSHConnection::onAuthPublickey(ssh_session session, const char* user, ssh_key pubkey,
+                                   char signatureState, void* userdata) {
   (void)session;
   auto* self = static_cast<SSHConnection*>(userdata);
-  if (!self) {
+  if (self == nullptr) {
     return SSH_AUTH_DENIED;
   }
   return self->handleAuthPublickey(user, pubkey, signatureState);
 }
 
-int SSHConnection::onMessage(ssh_session session, ssh_message message,
-                             void* userdata) {
+int SSHConnection::onMessage(ssh_session session, ssh_message message, void* userdata) {
   (void)session;
   auto* self = static_cast<SSHConnection*>(userdata);
-  if (!self || !message) {
+  if (self == nullptr || message == nullptr) {
     return 1;
   }
   return self->handleMessage(message);
 }
 
 int SSHConnection::handleAuthPassword(const char* user, const char* password) {
-  if (!user || !password) {
+  if (user == nullptr || password == nullptr) {
     return SSH_AUTH_DENIED;
   }
 
@@ -372,18 +364,17 @@ int SSHConnection::handleAuthPassword(const char* user, const char* password) {
     return SSH_AUTH_SUCCESS;
   }
 
-  if (server_ && !clientIp_.empty()) {
+  if (server_ != nullptr && !clientIp_.empty()) {
     server_->recordAuthFailure(clientIp_);
   }
-  LOG_WARN("Password authentication failed for user=" + std::string(user) +
-           " from " + clientIp_);
+  LOG_WARN("Password authentication failed for user=" + std::string(user) + " from " + clientIp_);
   return SSH_AUTH_DENIED;
 }
 
 int SSHConnection::handleAuthPublickey(const char* user, ssh_key clientPubKey,
                                        char signatureState) {
-  if (!user || !clientPubKey) {
-    if (server_ && !clientIp_.empty()) {
+  if (user == nullptr || clientPubKey == nullptr) {
+    if (server_ != nullptr && !clientIp_.empty()) {
       server_->recordAuthFailure(clientIp_);
     }
     return SSH_AUTH_DENIED;
@@ -391,31 +382,27 @@ int SSHConnection::handleAuthPublickey(const char* user, ssh_key clientPubKey,
 
   auto& configManager = ConfigManager::getInstance();
   if (!configManager.userExists(user)) {
-    if (server_ && !clientIp_.empty()) {
+    if (server_ != nullptr && !clientIp_.empty()) {
       server_->recordAuthFailure(clientIp_);
     }
-    LOG_WARN("Public key authentication failed: user not found: " +
-             std::string(user));
+    LOG_WARN("Public key authentication failed: user not found: " + std::string(user));
     return SSH_AUTH_DENIED;
   }
 
-  if (signatureState != SSH_PUBLICKEY_STATE_NONE &&
-      signatureState != SSH_PUBLICKEY_STATE_VALID) {
-    if (server_ && !clientIp_.empty()) {
+  if (signatureState != SSH_PUBLICKEY_STATE_NONE && signatureState != SSH_PUBLICKEY_STATE_VALID) {
+    if (server_ != nullptr && !clientIp_.empty()) {
       server_->recordAuthFailure(clientIp_);
     }
-    LOG_WARN(
-        "Public key authentication failed: invalid signature state for user=" +
-        std::string(user));
+    LOG_WARN("Public key authentication failed: invalid signature state for user=" +
+             std::string(user));
     return SSH_AUTH_DENIED;
   }
 
   unsigned char* hash = nullptr;
   size_t hashLen = 0;
-  int rc = ssh_get_publickey_hash(clientPubKey, SSH_PUBLICKEY_HASH_SHA256,
-                                  &hash, &hashLen);
-  if (rc != SSH_OK || !hash || hashLen == 0) {
-    if (server_ && !clientIp_.empty()) {
+  int rc = ssh_get_publickey_hash(clientPubKey, SSH_PUBLICKEY_HASH_SHA256, &hash, &hashLen);
+  if (rc != SSH_OK || hash == nullptr || hashLen == 0) {
+    if (server_ != nullptr && !clientIp_.empty()) {
       server_->recordAuthFailure(clientIp_);
     }
     LOG_WARN(
@@ -427,19 +414,17 @@ int SSHConnection::handleAuthPublickey(const char* user, ssh_key clientPubKey,
 
   std::stringstream ss;
   for (size_t i = 0; i < hashLen; i++) {
-    ss << std::hex << std::setw(2) << std::setfill('0')
-       << static_cast<int>(hash[i]);
+    ss << std::hex << std::setw(2) << std::setfill('0') << static_cast<int>(hash[i]);
   }
   std::string keyFingerprint = ss.str();
   ssh_clean_pubkey_hash(&hash);
 
   if (!configManager.verifyUserPublicKey(user, keyFingerprint)) {
-    if (server_ && !clientIp_.empty()) {
+    if (server_ != nullptr && !clientIp_.empty()) {
       server_->recordAuthFailure(clientIp_);
     }
-    LOG_WARN(
-        "Public key authentication failed: fingerprint mismatch for user=" +
-        std::string(user));
+    LOG_WARN("Public key authentication failed: fingerprint mismatch for user=" +
+             std::string(user));
     return SSH_AUTH_DENIED;
   }
 
@@ -478,38 +463,38 @@ void SSHConnection::handleChannelOpen(ssh_message message) {
     return;
   }
 
-  if (channel_) {
+  if (channel_ != nullptr) {
     ssh_message_reply_default(message);
     return;
   }
   channel_ = ssh_message_channel_request_open_reply_accept(message);
-  if (!channel_) return;
+  if (channel_ == nullptr) return;
   ssh_channel_set_blocking(channel_, 0);
   channelCallbacks_.userdata = this;
-  channelCallbacks_.channel_pty_request_function =
-      [](ssh_session, ssh_channel, const char* term, int w, int h, int, int, void* opaque) {
-        auto& t = static_cast<SSHConnection*>(opaque)->terminal_;
-        if (term && *term && strlen(term) <= 128) t.name = term;
-        t.requested = true;
-        t.resize(w, h);
-        LOG_DEBUG("PTY request user=" + static_cast<SSHConnection*>(opaque)->username_ +
-                  " cols=" + std::to_string(t.cols) + " rows=" + std::to_string(t.rows));
-        return 0;
-      };
-  channelCallbacks_.channel_pty_window_change_function =
-      [](ssh_session, ssh_channel, int w, int h, int, int, void* opaque) {
-        auto& connection = *static_cast<SSHConnection*>(opaque);
-        connection.terminal_.resize(w, h);
-        LOG_DEBUG("PTY resize user=" + connection.username_ +
-                  " cols=" + std::to_string(w) + " rows=" + std::to_string(h));
-        return 0;
-      };
+  channelCallbacks_.channel_pty_request_function = [](ssh_session, ssh_channel, const char* term,
+                                                      int w, int h, int, int, void* opaque) {
+    auto& t = static_cast<SSHConnection*>(opaque)->terminal_;
+    if (term != nullptr && *term != '\0' && strlen(term) <= 128) t.name = term;
+    t.requested = true;
+    t.resize(w, h);
+    LOG_DEBUG("PTY request user=" + static_cast<SSHConnection*>(opaque)->username_ +
+              " cols=" + std::to_string(t.cols) + " rows=" + std::to_string(t.rows));
+    return 0;
+  };
+  channelCallbacks_.channel_pty_window_change_function = [](ssh_session, ssh_channel, int w, int h,
+                                                            int, int, void* opaque) {
+    auto& connection = *static_cast<SSHConnection*>(opaque);
+    connection.terminal_.resize(w, h);
+    LOG_DEBUG("PTY resize user=" + connection.username_ + " cols=" + std::to_string(w) +
+              " rows=" + std::to_string(h));
+    return 0;
+  };
   ssh_callbacks_init(&channelCallbacks_);
   if (ssh_set_channel_callbacks(channel_, &channelCallbacks_) != SSH_OK) closing_ = true;
 }
 
 void SSHConnection::handleChannelRequest(ssh_message message) {
-  if (!channel_ || interactiveSessionRequested_) {
+  if (channel_ == nullptr || interactiveSessionRequested_) {
     ssh_message_reply_default(message);
     return;
   }
@@ -533,7 +518,7 @@ void SSHConnection::handleChannelRequest(ssh_message message) {
     case SSH_CHANNEL_REQUEST_EXEC: {
       // Exec 请求 - 获取命令
       const char* cmd = ssh_message_channel_request_command(message);
-      if (cmd) {
+      if (cmd != nullptr) {
         rawCommand_ = cmd;
         ssh_message_channel_request_reply_success(message);
         interactiveSessionRequested_ = true;
@@ -567,7 +552,8 @@ void SSHServer::reportMetrics() {
   auto quantile = [&](size_t p) {
     return samples.empty() ? 0 : samples[(samples.size() * p + 99) / 100 - 1];
   };
-  size_t pages = 0, resident = 0;
+  size_t pages = 0;
+  size_t resident = 0;
   std::ifstream("/proc/self/statm") >> pages >> resident;
   const auto now = std::chrono::steady_clock::now();
   const auto seconds = std::chrono::duration<double>(now - lastReport_).count();
@@ -575,7 +561,9 @@ void SSHServer::reportMetrics() {
   auto count = [](const char* path) {
     size_t n = 0;
     if (DIR* dir = opendir(path)) {
-      while (auto entry = readdir(dir)) if (entry->d_name[0] != '.') ++n;
+      while (auto* entry = readdir(dir)) {
+        if (entry->d_name[0] != '.') ++n;
+      }
       closedir(dir);
     }
     return n;
@@ -586,28 +574,26 @@ void SSHServer::reportMetrics() {
       << " setup_pending=" << threadPool_->queueSize() << " rejected_total=" << rejected_.load()
       << " queue_expired_total=" << reactor_.expired() << " ready_samples=" << samples.size()
       << " ready_us_p95=" << quantile(95) << " ready_us_p99=" << quantile(99)
-      << " bytes_per_sec=" << bytes_.exchange(0) / std::max(0.001, seconds)
-      << " threads=" << count("/proc/self/task") << " open_fds=" << (fds ? fds - 1 : 0)
+      << " bytes_per_sec=" << static_cast<double>(bytes_.exchange(0)) / std::max(0.001, seconds)
+      << " threads=" << count("/proc/self/task") << " open_fds=" << (fds != 0 ? fds - 1 : 0)
       << " rss_bytes=" << resident * sysconf(_SC_PAGESIZE);
   LOG_INFO(out.str());
 }
 
-SSHServer::SSHServer()
-    : sshbind_(nullptr), port_(DEFAULT_SSH_PORT), running_(false) {}
+SSHServer::SSHServer() : sshbind_(nullptr), port_(DEFAULT_SSH_PORT), running_(false) {}
 
 SSHServer::~SSHServer() { stop(); }
 
-bool SSHServer::initialize(const std::string& listenAddr, int port,
-                           const std::string& hostKeyPath,
+bool SSHServer::initialize(const std::string& listenAddr, int port, const std::string& hostKeyPath,
                            std::shared_ptr<IEventLoop> eventLoop) {
   listenAddr_ = listenAddr;
   port_ = port;
   hostKeyPath_ = hostKeyPath;
-  eventLoop_ = eventLoop;
+  eventLoop_ = std::move(eventLoop);
 
   // 创建 ssh_bind
   sshbind_ = ssh_bind_new();
-  if (!sshbind_) {
+  if (sshbind_ == nullptr) {
     LOG_ERROR("Failed to create ssh_bind");
     return false;
   }
@@ -619,8 +605,8 @@ bool SSHServer::initialize(const std::string& listenAddr, int port,
     sshbind_ = nullptr;
     return false;
   }
-  if (ssh_bind_options_set(sshbind_, SSH_BIND_OPTIONS_BINDPORT_STR,
-                           std::to_string(port).c_str()) != 0) {
+  if (ssh_bind_options_set(sshbind_, SSH_BIND_OPTIONS_BINDPORT_STR, std::to_string(port).c_str()) !=
+      0) {
     LOG_ERROR("Failed to set bind port: " + std::to_string(port));
     ssh_bind_free(sshbind_);
     sshbind_ = nullptr;
@@ -629,9 +615,8 @@ bool SSHServer::initialize(const std::string& listenAddr, int port,
 
   // 设置主机密钥（RSA）
   if (!hostKeyPath.empty()) {
-    std::string rsaKeyPath = hostKeyPath;
-    if (ssh_bind_options_set(sshbind_, SSH_BIND_OPTIONS_RSAKEY, rsaKeyPath.c_str()) != 0) {
-      LOG_ERROR("Failed to set RSA host key: " + rsaKeyPath);
+    if (ssh_bind_options_set(sshbind_, SSH_BIND_OPTIONS_RSAKEY, hostKeyPath.c_str()) != 0) {
+      LOG_ERROR("Failed to set RSA host key: " + hostKeyPath);
       ssh_bind_free(sshbind_);
       sshbind_ = nullptr;
       return false;
@@ -641,8 +626,7 @@ bool SSHServer::initialize(const std::string& listenAddr, int port,
     std::string ecdsaKeyPath = hostKeyPath + "_ecdsa";
     struct stat st;
     if (stat(ecdsaKeyPath.c_str(), &st) == 0) {
-      if (ssh_bind_options_set(sshbind_, SSH_BIND_OPTIONS_ECDSAKEY,
-                               ecdsaKeyPath.c_str()) != 0) {
+      if (ssh_bind_options_set(sshbind_, SSH_BIND_OPTIONS_ECDSAKEY, ecdsaKeyPath.c_str()) != 0) {
         LOG_WARN("Failed to set ECDSA host key: " + ecdsaKeyPath);
       }
     }
@@ -670,17 +654,19 @@ bool SSHServer::initialize(const std::string& listenAddr, int port,
   // 创建线程池
   const auto config = ConfigManager::getInstance().getServerConfig();
   settings_ = config.ssh;
-  if (!reactor_.start(settings_.ioThreads, settings_.queueCapacity, settings_.queueTimeoutMs)) return false;
-  threadPool_ = std::make_shared<ThreadPool>(config.cluster.forwardTaskThreads, settings_.queueCapacity);
+  if (!reactor_.start(settings_.ioThreads, settings_.queueCapacity, settings_.queueTimeoutMs)) {
+    return false;
+  }
+  threadPool_ =
+      std::make_shared<ThreadPool>(config.cluster.forwardTaskThreads, settings_.queueCapacity);
   threadPool_->start();
 
-  LOG_INFO("SSHServer initialized on " + listenAddr + ":" +
-           std::to_string(port));
+  LOG_INFO("SSHServer initialized on " + listenAddr + ":" + std::to_string(port));
   return true;
 }
 
 bool SSHServer::start() {
-  if (!sshbind_) {
+  if (sshbind_ == nullptr) {
     LOG_ERROR("Server not initialized");
     return false;
   }
@@ -700,7 +686,7 @@ void SSHServer::stop() {
   // 通过 shutdown 打断阻塞中的 ssh_bind_accept；
   // 不直接 close 监听 fd：fd 生命周期由 ssh_bind_free 统一管理，
   // 手动 close 既不能可靠唤醒 accept，还会导致 ssh_bind_free double-close/fd 复用。
-  if (sshbind_) {
+  if (sshbind_ != nullptr) {
     socket_t fd = ssh_bind_get_fd(sshbind_);
     if (fd != -1) {
       shutdown(fd, SHUT_RDWR);
@@ -721,7 +707,7 @@ void SSHServer::stop() {
     threadPool_->stop(false);
   }
 
-  if (sshbind_) {
+  if (sshbind_ != nullptr) {
     ssh_bind_free(sshbind_);
     sshbind_ = nullptr;
   }
@@ -740,7 +726,7 @@ void SSHServer::acceptLoop() {
   while (running_) {
     // 创建新的会话
     ssh_session session = ssh_new();
-    if (!session) {
+    if (session == nullptr) {
       LOG_ERROR("Failed to create ssh session");
       continue;
     }
@@ -749,8 +735,7 @@ void SSHServer::acceptLoop() {
     int rc = ssh_bind_accept(sshbind_, session);
     if (rc == SSH_ERROR) {
       if (running_) {
-        LOG_ERROR("Failed to accept connection: " +
-                  std::string(ssh_get_error(sshbind_)));
+        LOG_ERROR("Failed to accept connection: " + std::string(ssh_get_error(sshbind_)));
       }
       ssh_free(session);
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -764,8 +749,7 @@ void SSHServer::acceptLoop() {
     std::string clientIpStr = "unknown";
     memset(&clientAddr, 0, sizeof(clientAddr));
     if (fd != -1 &&
-        getpeername(fd, reinterpret_cast<struct sockaddr*>(&clientAddr),
-                    &addrLen) == 0) {
+        getpeername(fd, reinterpret_cast<struct sockaddr*>(&clientAddr), &addrLen) == 0) {
       char clientIp[INET6_ADDRSTRLEN] = {0};
       const void* addrPtr = nullptr;
       int family = AF_UNSPEC;
@@ -774,12 +758,10 @@ void SSHServer::acceptLoop() {
         addrPtr = &reinterpret_cast<struct sockaddr_in*>(&clientAddr)->sin_addr;
       } else if (clientAddr.ss_family == AF_INET6) {
         family = AF_INET6;
-        addrPtr =
-            &reinterpret_cast<struct sockaddr_in6*>(&clientAddr)->sin6_addr;
+        addrPtr = &reinterpret_cast<struct sockaddr_in6*>(&clientAddr)->sin6_addr;
       }
 
-      if (addrPtr &&
-          inet_ntop(family, addrPtr, clientIp, sizeof(clientIp)) != nullptr) {
+      if (addrPtr != nullptr && inet_ntop(family, addrPtr, clientIp, sizeof(clientIp)) != nullptr) {
         clientIpStr = clientIp;
       }
     }
@@ -807,20 +789,18 @@ void SSHServer::acceptLoop() {
       ++rejected_;
       continue;
     }
-    if (!reactor_.submit([owned = std::move(conn)](Interest& io) {
-          return owned->advance(io);
-        })) ++rejected_;
+    if (!reactor_.submit([owned = std::move(conn)](Interest& io) { return owned->advance(io); })) {
+      ++rejected_;
+    }
   }
 }
 
-bool SSHServer::authenticateUser(const std::string& username,
-                                 const std::string& password) {
+bool SSHServer::authenticateUser(const std::string& username, const std::string& password) {
   auto& configManager = ConfigManager::getInstance();
   return configManager.verifyUserPassword(username, password);
 }
 
-bool SSHServer::checkUserPublicKey(const std::string& username,
-                                   const std::string& publicKey) {
+bool SSHServer::checkUserPublicKey(const std::string& username, const std::string& publicKey) {
   auto& configManager = ConfigManager::getInstance();
   return configManager.verifyUserPublicKey(username, publicKey);
 }

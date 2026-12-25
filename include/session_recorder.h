@@ -49,9 +49,8 @@ class SessionRecorder : public NonCopyable {
    * @param hostname 目标主机名
    * @return 是否成功
    */
-  bool startRecording(const std::string& sessionPath,
-                      const std::string& username, const std::string& assetId,
-                      const std::string& hostname);
+  bool startRecording(const std::string& sessionPath, const std::string& username,
+                      const std::string& assetId, const std::string& hostname);
 
   /**
    * @brief 停止录制

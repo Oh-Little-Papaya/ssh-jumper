@@ -133,11 +133,9 @@ jobs:
           export SERVER_USERS="admin:$JUMP_PASS,developer:$DEVELOPER_PASS,ops:$OPS_PASS"
           bash docker/test.sh
 
-  # Existing formatting and static-analysis findings remain advisory.
   lint:
     runs-on: ubuntu-22.04
-    timeout-minutes: 30
-    continue-on-error: true
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -147,20 +145,24 @@ jobs:
       - uses: ./.github/actions/perf-deps
         with:
           cache-key: lint
-      - run: sudo apt-get install -y --no-install-recommends clang-format clang-tidy
+
+      - name: Install LLVM 14 lint tools
+        id: tools
+        run: |
+          sudo apt-get install -y --no-install-recommends clang-format-14 clang-tidy-14
+          clang-format-14 --version
+          clang-tidy-14 --version
 
       - name: clang-format check
-        id: format
-        continue-on-error: true
         run: |
-          clang-format --dry-run --Werror \
-            src/*.cpp include/*.h tests/*.cpp tests/*.h func_tests/*.cpp func_tests/*.h
+          clang-format-14 --dry-run --Werror \
+            src/*.cpp src/*.h include/*.h tests/*.cpp tests/*.h tests/perf/*.cpp \
+            func_tests/*.cpp func_tests/*.h
 
       - name: clang-tidy check
+        # Report both sets of findings even when formatting failed.
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: |
           cmake -S . -B build-lint -G Ninja -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
-          clang-tidy -p build-lint src/*.cpp
-
-      - name: Report formatting issues
-        if: steps.format.outcome == 'failure'
-        run: exit 1
+          clang-tidy-14 -p build-lint --warnings-as-errors='*' \
+            --header-filter="^$PWD/(src|include)/" src/*.cpp
